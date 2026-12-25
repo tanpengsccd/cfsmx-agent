@@ -98,8 +98,8 @@ jobs:
           "./dist/${{ matrix.asset }}" version
 
   test-and-build-darwin:
-    name: Test & Build (macos-15 · darwin-amd64 & darwin-arm64)
-    runs-on: macos-15
+    name: Test & Build (macos-latest · darwin-amd64 & darwin-arm64)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
