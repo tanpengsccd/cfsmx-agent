@@ -76,7 +76,7 @@ impl InstancePaths {
             let binary_file = PathBuf::from(program_files)
                 .join("cfsmx-agent")
                 .join(format!("{service_name}.exe"));
-            return Ok(Self {
+            Ok(Self {
                 instance: slug,
                 config_file: config_dir.join("config.conf"),
                 traffic_file: config_dir.join("traffic.json"),
@@ -90,7 +90,7 @@ impl InstancePaths {
                 binary_file,
                 config_dir,
                 user_mode: false,
-            });
+            })
         }
 
         #[cfg(not(target_os = "windows"))]

@@ -294,6 +294,9 @@ fn stop_and_disable_legacy_service(service_name: &str) -> bool {
             let _ = std::process::Command::new("systemctl")
                 .args(["disable", &unit])
                 .status();
+            if !stop_ok {
+                warn!(unit = %unit, "systemctl stop returned non-zero (legacy service may already be stopped)");
+            }
             return stop_ok;
         }
         if std::path::Path::new("/sbin/openrc-run").exists() {
@@ -304,6 +307,9 @@ fn stop_and_disable_legacy_service(service_name: &str) -> bool {
             let _ = std::process::Command::new("rc-update")
                 .args(["del", service_name, "default"])
                 .status();
+            if !stop_ok {
+                warn!(service = %service_name, "rc-service stop returned non-zero");
+            }
             return stop_ok;
         }
         false

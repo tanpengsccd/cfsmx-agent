@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-binaries:
+  build-linux-and-windows:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -35,16 +35,6 @@ jobs:
             asset: cfsmx-agent-linux-armv7
             ext: ""
             cross_linux: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: cfsmx-agent-darwin-amd64
-            ext: ""
-            cross_linux: false
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: cfsmx-agent-darwin-arm64
-            ext: ""
-            cross_linux: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: cfsmx-agent-windows-amd64.exe
@@ -83,9 +73,36 @@ jobs:
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
+  build-darwin:
+    name: Build (darwin-amd64 & darwin-arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-darwin-both
+      - name: Build darwin-amd64 and darwin-arm64 release binaries
+        env:
+          CFSMX_GIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p dist
+          cargo build --release --locked --target x86_64-apple-darwin -p cfsmx-agent
+          cp target/x86_64-apple-darwin/release/cfsmx-agent dist/cfsmx-agent-darwin-amd64
+          cargo build --release --locked --target aarch64-apple-darwin -p cfsmx-agent
+          cp target/aarch64-apple-darwin/release/cfsmx-agent dist/cfsmx-agent-darwin-arm64
+          ls -lh dist/cfsmx-agent-darwin-*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-darwin
+          path: dist/cfsmx-agent-darwin-*
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-binaries
+    needs: [build-linux-and-windows, build-darwin]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -121,7 +138,7 @@ jobs:
 
   publish-docker:
     name: Publish Multi-Arch Docker Image
-    needs: build-binaries
+    needs: [build-linux-and-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

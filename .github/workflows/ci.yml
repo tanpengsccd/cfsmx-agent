@@ -37,7 +37,7 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-  build-7-targets:
+  build-linux-and-windows:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -59,16 +59,6 @@ jobs:
             asset: cfsmx-agent-linux-armv7
             ext: ""
             cross_linux: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: cfsmx-agent-darwin-amd64
-            ext: ""
-            cross_linux: false
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: cfsmx-agent-darwin-arm64
-            ext: ""
-            cross_linux: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: cfsmx-agent-windows-amd64.exe
@@ -102,7 +92,31 @@ jobs:
           cp "target/${{ matrix.target }}/release/cfsmx-agent${{ matrix.ext }}" "dist/${{ matrix.asset }}"
           ls -lh "dist/${{ matrix.asset }}"
       - name: Verify native binary version output
-        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
         run: |
           "./dist/${{ matrix.asset }}" version
+
+  build-darwin:
+    name: Build (darwin-amd64 & darwin-arm64)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: darwin-both
+      - name: Build darwin-amd64 and darwin-arm64 release binaries
+        env:
+          CFSMX_GIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p dist
+          cargo build --release --locked --target x86_64-apple-darwin -p cfsmx-agent
+          cp target/x86_64-apple-darwin/release/cfsmx-agent dist/cfsmx-agent-darwin-amd64
+          cargo build --release --locked --target aarch64-apple-darwin -p cfsmx-agent
+          cp target/aarch64-apple-darwin/release/cfsmx-agent dist/cfsmx-agent-darwin-arm64
+          ls -lh dist/cfsmx-agent-darwin-*
+          ./dist/cfsmx-agent-darwin-arm64 version

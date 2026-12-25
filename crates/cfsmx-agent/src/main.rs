@@ -227,10 +227,15 @@ fn init_tracing(debug: bool) {
 }
 
 #[cfg(windows)]
-fn run_as_windows_service(run_args: RunArgs) -> Result<()> {
+mod windows_scm {
     use std::ffi::OsString;
     use std::sync::OnceLock;
     use std::time::Duration;
+
+    use anyhow::{Context, Result};
+    use cfsmx_agent::cli::RunArgs;
+    use cfsmx_agent::daemon::run_daemon;
+    use cfsmx_agent::paths::InstancePaths;
     use tokio::sync::watch;
     use windows_service::service::{
         ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
@@ -240,7 +245,6 @@ fn run_as_windows_service(run_args: RunArgs) -> Result<()> {
     use windows_service::{define_windows_service, service_dispatcher};
 
     static RUN_ARGS: OnceLock<RunArgs> = OnceLock::new();
-    let _ = RUN_ARGS.set(run_args.clone());
 
     define_windows_service!(ffi_service_main, windows_service_main);
 
@@ -282,10 +286,7 @@ fn run_as_windows_service(run_args: RunArgs) -> Result<()> {
             .enable_all()
             .build()
         {
-            Ok(rt) => match rt.block_on(run_daemon(&args, rx)) {
-                Ok(()) => 0,
-                Err(_) => 1,
-            },
+            Ok(rt) => u32::from(rt.block_on(run_daemon(&args, rx)).is_err()),
             Err(_) => 1,
         };
 
@@ -300,8 +301,16 @@ fn run_as_windows_service(run_args: RunArgs) -> Result<()> {
         });
     }
 
-    let service_name = InstancePaths::resolve(&run_args.common.instance)
-        .map_or_else(|_| "cfsmx-agent".to_owned(), |p| p.service_name);
-    service_dispatcher::start(service_name, ffi_service_main)
-        .context("failed starting Windows service dispatcher")
+    pub fn run(run_args: RunArgs) -> Result<()> {
+        let _ = RUN_ARGS.set(run_args.clone());
+        let service_name = InstancePaths::resolve(&run_args.common.instance)
+            .map_or_else(|_| "cfsmx-agent".to_owned(), |p| p.service_name);
+        service_dispatcher::start(service_name, ffi_service_main)
+            .context("failed starting Windows service dispatcher")
+    }
+}
+
+#[cfg(windows)]
+fn run_as_windows_service(run_args: RunArgs) -> Result<()> {
+    windows_scm::run(run_args)
 }

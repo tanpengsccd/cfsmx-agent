@@ -27,18 +27,10 @@ pub fn collect_socket_counts() -> SocketCounts {
 
 #[cfg(target_os = "linux")]
 fn collect_platform_sockets() -> SocketCounts {
-    let tcp4 = std::fs::read_to_string("/proc/net/tcp")
-        .map(|s| count_proc_net_lines(&s))
-        .unwrap_or(0);
-    let tcp6 = std::fs::read_to_string("/proc/net/tcp6")
-        .map(|s| count_proc_net_lines(&s))
-        .unwrap_or(0);
-    let udp4 = std::fs::read_to_string("/proc/net/udp")
-        .map(|s| count_proc_net_lines(&s))
-        .unwrap_or(0);
-    let udp6 = std::fs::read_to_string("/proc/net/udp6")
-        .map(|s| count_proc_net_lines(&s))
-        .unwrap_or(0);
+    let tcp4 = std::fs::read_to_string("/proc/net/tcp").map_or(0, |s| count_proc_net_lines(&s));
+    let tcp6 = std::fs::read_to_string("/proc/net/tcp6").map_or(0, |s| count_proc_net_lines(&s));
+    let udp4 = std::fs::read_to_string("/proc/net/udp").map_or(0, |s| count_proc_net_lines(&s));
+    let udp6 = std::fs::read_to_string("/proc/net/udp6").map_or(0, |s| count_proc_net_lines(&s));
     SocketCounts {
         tcp: tcp4.saturating_add(tcp6),
         udp: udp4.saturating_add(udp6),
