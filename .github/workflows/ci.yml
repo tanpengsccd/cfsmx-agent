@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -97,18 +97,24 @@ jobs:
         run: |
           "./dist/${{ matrix.asset }}" version
 
-  build-darwin:
-    name: Build (darwin-amd64 & darwin-arm64)
-    needs: test
-    runs-on: macos-latest
+  test-and-build-darwin:
+    name: Test & Build (macos-14 · darwin-amd64 & darwin-arm64)
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
           targets: x86_64-apple-darwin,aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           key: darwin-both
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace
       - name: Build darwin-amd64 and darwin-arm64 release binaries
         env:
           CFSMX_GIT_SHA: ${{ github.sha }}
