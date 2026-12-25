@@ -108,6 +108,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: bin-*
           path: artifacts
           merge-multiple: true
       - name: Generate SHA-256 checksums
@@ -144,6 +145,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: bin-cfsmx-agent-linux-*
           path: docker-bins
           merge-multiple: true
       - name: Prepare minimal static scratch Dockerfile context
