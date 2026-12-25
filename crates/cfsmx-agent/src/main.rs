@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Command::Run(ref run_args) = cli.command {
         if run_args.windows_service {
-            return run_as_windows_service(run_args.clone());
+            return run_as_windows_service(run_args);
         }
     }
 
@@ -301,7 +301,7 @@ mod windows_scm {
         });
     }
 
-    pub fn run(run_args: RunArgs) -> Result<()> {
+    pub fn run(run_args: &RunArgs) -> Result<()> {
         let _ = RUN_ARGS.set(run_args.clone());
         let service_name = InstancePaths::resolve(&run_args.common.instance)
             .map_or_else(|_| "cfsmx-agent".to_owned(), |p| p.service_name);
@@ -311,6 +311,6 @@ mod windows_scm {
 }
 
 #[cfg(windows)]
-fn run_as_windows_service(run_args: RunArgs) -> Result<()> {
+fn run_as_windows_service(run_args: &RunArgs) -> Result<()> {
     windows_scm::run(run_args)
 }
