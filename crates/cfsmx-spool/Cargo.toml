@@ -1,0 +1,24 @@
+[package]
+name = "cfsmx-spool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Crash-safe gzipped offline metrics spool with three hard disk guardrails, tiered downsampling, and streaming export"
+
+[lints]
+workspace = true
+
+[dependencies]
+cfsmx-protocol.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

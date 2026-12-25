@@ -1,0 +1,586 @@
+//! Crash-safe UTC daily-shard gzipped JSONL spool with three hard disk guardrails.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use cfsmx_protocol::MetricSample;
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use sysinfo::Disks;
+use thiserror::Error;
+use tracing::{debug, warn};
+
+/// Default maximum shard retention age in days (365 days).
+pub const DEFAULT_MAX_AGE_DAYS: u32 = 365;
+/// Default maximum total spool footprint on disk (500 MiB).
+pub const DEFAULT_MAX_BYTES: u64 = 500 * 1024 * 1024;
+/// Default minimum free space percentage on the spool filesystem (5.0%).
+pub const DEFAULT_MIN_FREE_DISK_PERCENT: f64 = 5.0;
+
+/// Spool storage errors.
+#[derive(Debug, Error)]
+pub enum SpoolError {
+    /// Filesystem I/O failure.
+    #[error("spool I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Serialization failure.
+    #[error("spool JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Configuration parameters controlling the three spool guardrails.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpoolConfig {
+    /// Root directory storing `YYYY-MM-DD.jsonl.gz` shards, `cursor.json`, and `corrupt/`.
+    pub dir: PathBuf,
+    /// Maximum age of shards in days before FIFO eviction.
+    pub max_age_days: u32,
+    /// Maximum total bytes occupied by all shards before FIFO eviction.
+    pub max_bytes: u64,
+    /// Minimum free disk percentage required on the spool partition.
+    pub min_free_disk_percent: f64,
+    /// Flush pending buffer automatically once this many samples accumulate.
+    pub flush_batch_size: usize,
+}
+
+impl SpoolConfig {
+    /// Builds a [`SpoolConfig`] with the production guardrail defaults (365d / 500 MiB / 5%).
+    #[must_use]
+    pub fn with_defaults(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            max_age_days: DEFAULT_MAX_AGE_DAYS,
+            max_bytes: DEFAULT_MAX_BYTES,
+            min_free_disk_percent: DEFAULT_MIN_FREE_DISK_PERCENT,
+            flush_batch_size: 16,
+        }
+    }
+}
+
+/// Available vs total bytes on the filesystem containing the spool directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpaceInfo {
+    /// Total partition capacity in bytes.
+    pub total_bytes: u64,
+    /// Currently available space in bytes.
+    pub available_bytes: u64,
+}
+
+impl DiskSpaceInfo {
+    /// Computes free space percentage (`0.0..=100.0`). Returns `100.0` if total is 0.
+    #[must_use]
+    pub fn free_percent(&self) -> f64 {
+        if self.total_bytes == 0 {
+            return 100.0;
+        }
+        (self.available_bytes as f64 / self.total_bytes as f64) * 100.0
+    }
+}
+
+/// Injectable filesystem free-space probe (enables deterministic unit testing of the 5% guardrail).
+pub trait DiskSpaceProvider: Send + Sync + std::fmt::Debug {
+    /// Returns disk space stats for the partition hosting `path`, or `None` if unavailable.
+    fn disk_space(&self, path: &Path) -> Option<DiskSpaceInfo>;
+}
+
+/// Production [`DiskSpaceProvider`] backed by `sysinfo::Disks`.
+#[derive(Debug, Default)]
+pub struct SysinfoDiskSpaceProvider;
+
+impl DiskSpaceProvider for SysinfoDiskSpaceProvider {
+    fn disk_space(&self, path: &Path) -> Option<DiskSpaceInfo> {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let disks = Disks::new_with_refreshed_list();
+        let mut best: Option<(usize, DiskSpaceInfo)> = None;
+        for disk in &disks {
+            let mount = disk.mount_point();
+            if canonical.starts_with(mount) {
+                let len = mount.as_os_str().len();
+                let info = DiskSpaceInfo {
+                    total_bytes: disk.total_space(),
+                    available_bytes: disk.available_space(),
+                };
+                if best.is_none_or(|(best_len, _)| len >= best_len) {
+                    best = Some((len, info));
+                }
+            }
+        }
+        best.map(|(_, info)| info)
+    }
+}
+
+/// Outcome of attempting to append or flush samples into the spool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// Buffered in memory pending next flush.
+    Buffered,
+    /// Flushed durably to daily `.jsonl.gz` shard(s).
+    Flushed(usize),
+    /// Paused because host disk remained below `min_free_disk_percent` even after FIFO eviction.
+    PausedLowDisk,
+}
+
+/// Summary produced by guardrail patrol (`enforce_limits`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatrolReport {
+    /// Shards removed due to `max_age_days`.
+    pub evicted_age: usize,
+    /// Shards removed due to `max_bytes`.
+    pub evicted_bytes: usize,
+    /// Shards removed due to `min_free_disk_percent`.
+    pub evicted_low_disk: usize,
+    /// Total bytes reclaimed during this patrol.
+    pub reclaimed_bytes: u64,
+    /// Remaining total bytes across all active shards.
+    pub remaining_bytes: u64,
+    /// True if disk space is STILL below `min_free_disk_percent` and writes must pause.
+    pub low_disk_paused: bool,
+}
+
+/// Metadata for a single UTC daily shard file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardInfo {
+    /// UTC date parsed from `YYYY-MM-DD.jsonl.gz`.
+    pub date: NaiveDate,
+    /// Absolute path to shard file.
+    pub path: PathBuf,
+    /// File size in bytes.
+    pub size_bytes: u64,
+}
+
+/// Offline spool store managing buffered writes, FIFO eviction, corruption quarantine, and reads.
+#[derive(Debug)]
+pub struct SpoolStore<P: DiskSpaceProvider = SysinfoDiskSpaceProvider> {
+    config: SpoolConfig,
+    disk_provider: P,
+    pending: Vec<MetricSample>,
+}
+
+impl SpoolStore<SysinfoDiskSpaceProvider> {
+    /// Opens a spool store using the real system disk-space provider.
+    pub fn open(config: SpoolConfig) -> Result<Self, SpoolError> {
+        Self::with_disk_provider(config, SysinfoDiskSpaceProvider)
+    }
+}
+
+impl<P: DiskSpaceProvider> SpoolStore<P> {
+    /// Opens a spool store with a custom [`DiskSpaceProvider`] (for tests or custom environments).
+    pub fn with_disk_provider(config: SpoolConfig, disk_provider: P) -> Result<Self, SpoolError> {
+        fs::create_dir_all(&config.dir)?;
+        Ok(Self {
+            config,
+            disk_provider,
+            pending: Vec::new(),
+        })
+    }
+
+    /// Returns the spool configuration.
+    #[must_use]
+    pub const fn config(&self) -> &SpoolConfig {
+        &self.config
+    }
+
+    /// Returns the number of buffered samples not yet flushed to disk.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Appends a sample to the in-memory buffer and flushes automatically when batch threshold is hit.
+    pub fn push(
+        &mut self,
+        sample: MetricSample,
+        now: DateTime<Utc>,
+    ) -> Result<WriteOutcome, SpoolError> {
+        self.pending.push(sample);
+        if self.pending.len() >= self.config.flush_batch_size.max(1) {
+            return self.flush_at(now);
+        }
+        Ok(WriteOutcome::Buffered)
+    }
+
+    /// Flushes all pending samples to their corresponding UTC daily `.jsonl.gz` shard(s) after enforcing limits.
+    pub fn flush(&mut self) -> Result<WriteOutcome, SpoolError> {
+        self.flush_at(Utc::now())
+    }
+
+    /// Flushes pending samples at an explicit reference timestamp `now` (deterministic for tests).
+    pub fn flush_at(&mut self, now: DateTime<Utc>) -> Result<WriteOutcome, SpoolError> {
+        let report = self.enforce_limits(now)?;
+        if report.low_disk_paused {
+            warn!(
+                min_free_percent = self.config.min_free_disk_percent,
+                dropped_pending = self.pending.len(),
+                "spool writes paused: host disk free space remains below threshold after eviction"
+            );
+            self.pending.clear();
+            return Ok(WriteOutcome::PausedLowDisk);
+        }
+
+        if self.pending.is_empty() {
+            return Ok(WriteOutcome::Flushed(0));
+        }
+
+        let batch = std::mem::take(&mut self.pending);
+        let written = batch.len();
+        let mut by_date: BTreeMap<NaiveDate, Vec<MetricSample>> = BTreeMap::new();
+        for sample in batch {
+            let date = Utc
+                .timestamp_millis_opt(sample.timestamp)
+                .single()
+                .map_or_else(|| now.date_naive(), |dt| dt.date_naive());
+            by_date.entry(date).or_default().push(sample);
+        }
+
+        for (date, samples) in by_date {
+            let shard_path = self.shard_path(date);
+            append_gzip_lines(&shard_path, &samples)?;
+        }
+
+        // Re-check byte cap immediately after writing in case this write crossed max_bytes.
+        let _ = self.enforce_limits(now)?;
+        Ok(WriteOutcome::Flushed(written))
+    }
+
+    /// Enforces all three hard guardrails in order: age -> max bytes -> minimum free disk %.
+    pub fn enforce_limits(&self, now: DateTime<Utc>) -> Result<PatrolReport, SpoolError> {
+        let mut shards = self.list_shards()?;
+        let mut report = PatrolReport::default();
+
+        // 1. Age limit (FIFO oldest first)
+        let cutoff_date = (now - Duration::days(i64::from(self.config.max_age_days))).date_naive();
+        let mut kept = Vec::with_capacity(shards.len());
+        for shard in shards {
+            if shard.date < cutoff_date {
+                if fs::remove_file(&shard.path).is_ok() {
+                    report.evicted_age += 1;
+                    report.reclaimed_bytes =
+                        report.reclaimed_bytes.saturating_add(shard.size_bytes);
+                }
+            } else {
+                kept.push(shard);
+            }
+        }
+        shards = kept;
+
+        // 2. Total byte cap (FIFO oldest first)
+        let mut total_bytes: u64 = shards.iter().map(|s| s.size_bytes).sum();
+        let mut idx = 0usize;
+        while total_bytes > self.config.max_bytes && idx < shards.len() {
+            let victim = &shards[idx];
+            if fs::remove_file(&victim.path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(victim.size_bytes);
+                report.evicted_bytes += 1;
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(victim.size_bytes);
+            }
+            idx += 1;
+        }
+        shards.drain(0..idx);
+
+        // 3. Host disk free space guardrail (FIFO oldest first, then pause writes if still below threshold)
+        if let Some(space) = self.disk_provider.disk_space(&self.config.dir) {
+            if space.free_percent() < self.config.min_free_disk_percent {
+                let mut evict_idx = 0usize;
+                while evict_idx < shards.len() {
+                    let current_space = self
+                        .disk_provider
+                        .disk_space(&self.config.dir)
+                        .unwrap_or(space);
+                    if current_space.free_percent() >= self.config.min_free_disk_percent {
+                        break;
+                    }
+                    let victim = &shards[evict_idx];
+                    if fs::remove_file(&victim.path).is_ok() {
+                        total_bytes = total_bytes.saturating_sub(victim.size_bytes);
+                        report.evicted_low_disk += 1;
+                        report.reclaimed_bytes =
+                            report.reclaimed_bytes.saturating_add(victim.size_bytes);
+                    }
+                    evict_idx += 1;
+                }
+                let final_space = self
+                    .disk_provider
+                    .disk_space(&self.config.dir)
+                    .unwrap_or(space);
+                if final_space.free_percent() < self.config.min_free_disk_percent {
+                    report.low_disk_paused = true;
+                }
+            }
+        }
+
+        report.remaining_bytes = total_bytes;
+        Ok(report)
+    }
+
+    /// Lists all active `YYYY-MM-DD.jsonl.gz` shards sorted oldest-first.
+    pub fn list_shards(&self) -> Result<Vec<ShardInfo>, SpoolError> {
+        let mut shards = Vec::new();
+        if !self.config.dir.exists() {
+            return Ok(shards);
+        }
+        for entry in fs::read_dir(&self.config.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(date_str) = name.strip_suffix(".jsonl.gz") else {
+                continue;
+            };
+            let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+                continue;
+            };
+            let size_bytes = entry.metadata().map_or(0, |m| m.len());
+            shards.push(ShardInfo {
+                date,
+                path,
+                size_bytes,
+            });
+        }
+        shards.sort_by_key(|s| s.date);
+        Ok(shards)
+    }
+
+    /// Reads all valid [`MetricSample`] lines from a shard, skipping corrupted JSON lines.
+    /// If the gzip container itself is unreadable, quarantines the shard into `corrupt/` and returns empty.
+    pub fn read_shard_resilient(&self, shard: &ShardInfo) -> Result<Vec<MetricSample>, SpoolError> {
+        let file = fs::File::open(&shard.path)?;
+        let decoder = MultiGzDecoder::new(file);
+        let mut reader = BufReader::new(decoder);
+        let mut line = String::new();
+        let mut samples = Vec::new();
+        let mut skipped_lines = 0usize;
+
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<MetricSample>(trimmed) {
+                        Ok(sample) => samples.push(sample),
+                        Err(err) => {
+                            skipped_lines += 1;
+                            debug!(path = %shard.path.display(), error = %err, "skipping corrupt JSONL line in spool shard");
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        path = %shard.path.display(),
+                        error = %err,
+                        recovered_samples = samples.len(),
+                        "corrupt gzip shard detected; quarantining to corrupt/"
+                    );
+                    let _ = self.quarantine_shard(&shard.path);
+                    break;
+                }
+            }
+        }
+
+        if skipped_lines > 0 {
+            warn!(
+                path = %shard.path.display(),
+                skipped_lines,
+                "skipped corrupted lines while reading spool shard"
+            );
+        }
+        Ok(samples)
+    }
+
+    /// Returns total disk bytes currently occupied by all active shards.
+    pub fn total_bytes(&self) -> Result<u64, SpoolError> {
+        Ok(self.list_shards()?.iter().map(|s| s.size_bytes).sum())
+    }
+
+    /// Queries current free disk percentage on the spool filesystem.
+    #[must_use]
+    pub fn free_disk_percent(&self) -> Option<f64> {
+        self.disk_provider
+            .disk_space(&self.config.dir)
+            .map(|s| s.free_percent())
+    }
+
+    fn shard_path(&self, date: NaiveDate) -> PathBuf {
+        self.config
+            .dir
+            .join(format!("{}.jsonl.gz", date.format("%Y-%m-%d")))
+    }
+
+    fn quarantine_shard(&self, path: &Path) -> Result<PathBuf, SpoolError> {
+        let corrupt_dir = self.config.dir.join("corrupt");
+        fs::create_dir_all(&corrupt_dir)?;
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown.jsonl.gz");
+        let dest = corrupt_dir.join(format!("{stem}.{}", Utc::now().timestamp()));
+        fs::rename(path, &dest)?;
+        Ok(dest)
+    }
+}
+
+fn append_gzip_lines(path: &Path, samples: &[MetricSample]) -> Result<(), SpoolError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut encoder = GzEncoder::new(file, Compression::fast());
+    for sample in samples {
+        serde_json::to_writer(&mut encoder, sample)?;
+        encoder.write_all(b"\n")?;
+    }
+    let file = encoder.finish()?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    #[derive(Debug, Clone)]
+    struct FakeDisk {
+        total: u64,
+        available: Arc<AtomicU64>,
+    }
+
+    impl DiskSpaceProvider for FakeDisk {
+        fn disk_space(&self, _path: &Path) -> Option<DiskSpaceInfo> {
+            Some(DiskSpaceInfo {
+                total_bytes: self.total,
+                available_bytes: self.available.load(Ordering::SeqCst),
+            })
+        }
+    }
+
+    fn sample_at(ts_ms: i64, cpu: f64) -> MetricSample {
+        MetricSample {
+            timestamp: ts_ms,
+            cpu,
+            ram_total: 4096,
+            ram_used: 1024,
+            ..MetricSample::default()
+        }
+    }
+
+    #[test]
+    fn enforces_age_and_byte_limits_fifo() {
+        let dir = tempdir().expect("tempdir");
+        let disk = FakeDisk {
+            total: 100_000_000,
+            available: Arc::new(AtomicU64::new(50_000_000)),
+        };
+        let mut cfg = SpoolConfig::with_defaults(dir.path());
+        cfg.max_age_days = 10;
+        cfg.max_bytes = 250; // tight cap so only newest shard(s) survive
+        cfg.flush_batch_size = 1;
+
+        let mut store = SpoolStore::with_disk_provider(cfg, disk).expect("open");
+        let now = Utc.with_ymd_and_hms(2026, 6, 20, 12, 0, 0).unwrap();
+
+        // Day 1: 15 days old -> evicted by max_age_days
+        let old_ts = Utc
+            .with_ymd_and_hms(2026, 6, 1, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let _ = store.push(sample_at(old_ts, 10.0), now).expect("push");
+
+        // Day 2..4 within age window -> oldest evicted by max_bytes
+        for day in [17, 18, 19] {
+            let ts = Utc
+                .with_ymd_and_hms(2026, 6, day, 12, 0, 0)
+                .unwrap()
+                .timestamp_millis();
+            let _ = store
+                .push(sample_at(ts, f64::from(day)), now)
+                .expect("push");
+        }
+
+        let shards = store.list_shards().expect("list");
+        assert!(shards
+            .iter()
+            .all(|s| s.date >= NaiveDate::from_ymd_opt(2026, 6, 10).unwrap()));
+        let total: u64 = shards.iter().map(|s| s.size_bytes).sum();
+        assert!(total <= 250, "total bytes {total} exceeded cap 250");
+    }
+
+    #[test]
+    fn pauses_writes_when_free_disk_below_5_percent_even_after_eviction() {
+        let dir = tempdir().expect("tempdir");
+        let avail = Arc::new(AtomicU64::new(3_000_000)); // 3% of 100MB -> below 5%
+        let disk = FakeDisk {
+            total: 100_000_000,
+            available: avail,
+        };
+        let mut cfg = SpoolConfig::with_defaults(dir.path());
+        cfg.flush_batch_size = 1;
+        let mut store = SpoolStore::with_disk_provider(cfg, disk).expect("open");
+        let now = Utc.with_ymd_and_hms(2026, 6, 20, 12, 0, 0).unwrap();
+
+        // Seed an older shard file directly to verify eviction runs first
+        let seed_path = dir.path().join("2026-06-19.jsonl.gz");
+        append_gzip_lines(
+            &seed_path,
+            &[sample_at(now.timestamp_millis() - 86_400_000, 12.0)],
+        )
+        .expect("seed");
+        assert!(seed_path.exists());
+
+        let outcome = store
+            .push(sample_at(now.timestamp_millis(), 55.0), now)
+            .expect("push");
+        assert_eq!(outcome, WriteOutcome::PausedLowDisk);
+        assert!(
+            !seed_path.exists(),
+            "existing shard should have been evicted"
+        );
+        assert_eq!(store.list_shards().expect("list").len(), 0);
+    }
+
+    #[test]
+    fn quarantines_corrupt_gzip_shard_and_skips_bad_json_lines() {
+        let dir = tempdir().expect("tempdir");
+        let store = SpoolStore::open(SpoolConfig::with_defaults(dir.path())).expect("open");
+
+        // 1. Corrupt gzip file
+        let bad_gz = dir.path().join("2026-06-18.jsonl.gz");
+        fs::write(&bad_gz, b"not valid gzip bytes").expect("write corrupt");
+
+        // 2. Valid gzip file with one valid JSON line + one corrupt JSON line
+        let mixed_gz = dir.path().join("2026-06-19.jsonl.gz");
+        {
+            let file = fs::File::create(&mixed_gz).expect("create");
+            let mut enc = GzEncoder::new(file, Compression::fast());
+            let valid = serde_json::to_string(&sample_at(1_750_000_000_000, 22.5)).expect("json");
+            writeln!(enc, "{valid}").expect("write valid");
+            writeln!(enc, "{{broken_json").expect("write bad");
+            enc.finish().expect("finish");
+        }
+
+        let shards = store.list_shards().expect("list");
+        assert_eq!(shards.len(), 2);
+
+        let r0 = store.read_shard_resilient(&shards[0]).expect("read bad");
+        assert_eq!(r0.len(), 0);
+        assert!(!bad_gz.exists(), "corrupt shard should be moved out");
+        assert!(dir.path().join("corrupt").exists());
+
+        let r1 = store.read_shard_resilient(&shards[1]).expect("read mixed");
+        assert_eq!(r1.len(), 1);
+        assert!((r1[0].cpu - 22.5).abs() < f64::EPSILON);
+    }
+}
