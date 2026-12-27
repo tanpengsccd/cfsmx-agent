@@ -5,13 +5,16 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::system::NetBytes;
 
 const GIB_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
+/// Maximum timezone offset spread (`UTC-12` to `UTC+14`) tolerated when comparing a saved
+/// `period_start` against the current billing-cycle start so timezone shifts never wipe monthly totals.
+pub const PERIOD_START_TZ_TOLERANCE_SECS: i64 = 14 * 3600;
 
 /// Errors raised while loading or persisting monthly traffic state.
 #[derive(Debug, Error)]
@@ -95,15 +98,16 @@ impl TrafficLedger {
     }
 
     /// Updates monthly counters from fresh interface counters at `now`, handling:
-    /// - billing-cycle rollover based on `reset_day` (`0` = never reset, `1..=31`)
+    /// - billing-cycle rollover based on `reset_day` (`0` = never reset, `1..=31`) in `now`'s timezone
+    /// - timezone-offset tolerance (`<= 14h`) when inheriting a `period_start` from another timezone
     /// - NIC reboot/counter wrap without decreasing period totals
     /// - NIC fingerprint change (re-bases raw counters while keeping period totals)
-    pub fn update_at(
+    pub fn update_at<Tz: TimeZone>(
         &mut self,
         current: &NetBytes,
         reset_day: u8,
         iface: &str,
-        now: DateTime<Utc>,
+        now: &DateTime<Tz>,
     ) -> (u64, u64) {
         let now_ts = now.timestamp();
         if self.state.interface != iface && !self.state.interface.is_empty() {
@@ -125,11 +129,17 @@ impl TrafficLedger {
         let saved_period = if self.state.period_start != 0 {
             self.state.period_start
         } else {
-            Utc.timestamp_opt(self.state.last_check, 0)
+            now.timezone()
+                .timestamp_opt(self.state.last_check, 0)
                 .single()
-                .map_or(0, |dt| period_start_ts(dt, reset_day))
+                .map_or(0, |dt| period_start_ts(&dt, reset_day))
         };
-        let rolled = period_start != 0 && saved_period != 0 && period_start != saved_period;
+        let within_tz_tolerance =
+            is_within_period_tz_tolerance(saved_period, period_start, self.state.last_check);
+        let rolled = period_start != 0
+            && saved_period != 0
+            && period_start != saved_period
+            && !within_tz_tolerance;
 
         if !current.fingerprint.is_empty()
             && !self.state.source_fp.is_empty()
@@ -173,14 +183,14 @@ impl TrafficLedger {
     }
 
     /// Applies an explicit server-dispatched or CLI traffic correction in GiB.
-    pub fn apply_correction_gb(
+    pub fn apply_correction_gb<Tz: TimeZone>(
         &mut self,
         current: &NetBytes,
         reset_day: u8,
         iface: &str,
         rx_gb: f64,
         tx_gb: f64,
-        now: DateTime<Utc>,
+        now: &DateTime<Tz>,
     ) -> Result<(), TrafficError> {
         if !rx_gb.is_finite() || rx_gb < 0.0 || !tx_gb.is_finite() || tx_gb < 0.0 {
             return Err(TrafficError::InvalidCorrection(format!(
@@ -262,15 +272,53 @@ fn write_atomic_json(path: &Path, state: &TrafficState) -> Result<(), TrafficErr
     Ok(())
 }
 
-/// Computes the Unix timestamp (seconds) of the start of the active billing cycle.
+/// Returns true if `saved_period` and `current_period` differ only by a timezone offset
+/// (`<= 14h`) while `last_check` falls within the active billing cycle.
 #[must_use]
-pub fn period_start_ts(now: DateTime<Utc>, reset_day: u8) -> i64 {
+pub fn is_within_period_tz_tolerance(
+    saved_period: i64,
+    current_period: i64,
+    last_check: i64,
+) -> bool {
+    saved_period > 0
+        && current_period > 0
+        && (current_period - saved_period).abs() <= PERIOD_START_TZ_TOLERANCE_SECS
+        && last_check >= saved_period.min(current_period)
+}
+
+/// Normalizes a migrated legacy [`TrafficState`]'s `period_start` to `now`'s timezone when
+/// it only differs by a timezone offset (`<= 14h`), preserving all accumulated monthly totals.
+pub fn normalize_migrated_period_start<Tz: TimeZone>(
+    state: &mut TrafficState,
+    reset_day: u8,
+    now: &DateTime<Tz>,
+) {
+    let current_period = period_start_ts(now, reset_day);
+    if current_period == 0 {
+        return;
+    }
+    if state.period_start == 0 {
+        if state.last_check >= current_period {
+            state.period_start = current_period;
+        }
+        return;
+    }
+    if is_within_period_tz_tolerance(state.period_start, current_period, state.last_check) {
+        state.period_start = current_period;
+    }
+}
+
+/// Computes the Unix timestamp (seconds) of the start of the active billing cycle
+/// in `now`'s timezone (matching upstream Go `cf-probe` `time.Now().Location()`).
+#[must_use]
+pub fn period_start_ts<Tz: TimeZone>(now: &DateTime<Tz>, reset_day: u8) -> i64 {
     if reset_day == 0 {
         return 0;
     }
     let reset_day = u32::from(reset_day.min(31));
-    let this_month = actual_reset_date(now.year(), now.month(), reset_day);
-    if now >= this_month {
+    let tz = now.timezone();
+    let this_month = actual_reset_date(&tz, now.year(), now.month(), reset_day, now);
+    if now.timestamp() >= this_month.timestamp() {
         return this_month.timestamp();
     }
     let (prev_year, prev_month) = if now.month() == 1 {
@@ -278,26 +326,55 @@ pub fn period_start_ts(now: DateTime<Utc>, reset_day: u8) -> i64 {
     } else {
         (now.year(), now.month() - 1)
     };
-    actual_reset_date(prev_year, prev_month, reset_day).timestamp()
+    actual_reset_date(&tz, prev_year, prev_month, reset_day, now).timestamp()
 }
 
-fn actual_reset_date(year: i32, month: u32, reset_day: u32) -> DateTime<Utc> {
+fn actual_reset_date<Tz: TimeZone>(
+    tz: &Tz,
+    year: i32,
+    month: u32,
+    reset_day: u32,
+    fallback: &DateTime<Tz>,
+) -> DateTime<Tz> {
     let last_day = last_day_of_month(year, month);
-    if reset_day <= last_day {
-        let date = NaiveDate::from_ymd_opt(year, month, reset_day)
-            .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, month, 1).unwrap_or_default());
-        return date
-            .and_hms_opt(0, 0, 0)
-            .map_or_else(Utc::now, |dt| dt.and_utc());
-    }
-    let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
+    let date = if reset_day <= last_day {
+        NaiveDate::from_ymd_opt(year, month, reset_day)
+            .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, month, 1).unwrap_or_default())
     } else {
-        (year, month + 1)
+        let (next_year, next_month) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
+        NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap_or_default()
     };
-    let date = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap_or_default();
-    date.and_hms_opt(0, 0, 0)
-        .map_or_else(Utc::now, |dt| dt.and_utc())
+    resolve_local_midnight(tz, date, fallback)
+}
+
+fn resolve_local_midnight<Tz: TimeZone>(
+    tz: &Tz,
+    date: NaiveDate,
+    fallback: &DateTime<Tz>,
+) -> DateTime<Tz> {
+    let Some(naive) = date.and_hms_opt(0, 0, 0) else {
+        return fallback.clone();
+    };
+    match tz.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) | chrono::LocalResult::Ambiguous(dt, _) => return dt,
+        chrono::LocalResult::None => {}
+    }
+    // Spring-forward DST gap at 00:00: step forward until a valid local instant exists (never panic).
+    for mins in [60, 120, 180] {
+        if let Some(shifted) = naive.checked_add_signed(Duration::minutes(mins)) {
+            match tz.from_local_datetime(&shifted) {
+                chrono::LocalResult::Single(dt) | chrono::LocalResult::Ambiguous(dt, _) => {
+                    return dt;
+                }
+                chrono::LocalResult::None => {}
+            }
+        }
+    }
+    fallback.clone()
 }
 
 fn last_day_of_month(year: i32, month: u32) -> u32 {
@@ -314,6 +391,7 @@ fn last_day_of_month(year: i32, month: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{FixedOffset, Utc};
     use tempfile::tempdir;
 
     #[test]
@@ -328,7 +406,7 @@ mod tests {
             tx: 2000,
             fingerprint: "eth0".to_owned(),
         };
-        assert_eq!(ledger.update_at(&n0, 15, "", t0), (0, 0));
+        assert_eq!(ledger.update_at(&n0, 15, "", &t0), (0, 0));
 
         let t1 = Utc.with_ymd_and_hms(2026, 3, 14, 23, 59, 0).unwrap();
         let n1 = NetBytes {
@@ -336,7 +414,7 @@ mod tests {
             tx: 8000,
             fingerprint: "eth0".to_owned(),
         };
-        assert_eq!(ledger.update_at(&n1, 15, "", t1), (4000, 6000));
+        assert_eq!(ledger.update_at(&n1, 15, "", &t1), (4000, 6000));
 
         // Simulate reboot: NIC counters drop back to 100/200 -> period totals do not regress
         let t2 = Utc.with_ymd_and_hms(2026, 3, 14, 23, 59, 30).unwrap();
@@ -345,7 +423,7 @@ mod tests {
             tx: 200,
             fingerprint: "eth0".to_owned(),
         };
-        assert_eq!(ledger.update_at(&n2, 15, "", t2), (4000, 6000));
+        assert_eq!(ledger.update_at(&n2, 15, "", &t2), (4000, 6000));
 
         // Cross reset day (March 15 00:05)
         let t3 = Utc.with_ymd_and_hms(2026, 3, 15, 0, 5, 0).unwrap();
@@ -354,7 +432,7 @@ mod tests {
             tx: 900,
             fingerprint: "eth0".to_owned(),
         };
-        assert_eq!(ledger.update_at(&n3, 15, "", t3), (500, 700));
+        assert_eq!(ledger.update_at(&n3, 15, "", &t3), (500, 700));
 
         ledger.flush().expect("flush");
         let reopened = TrafficLedger::open(&path).expect("reopen");
@@ -370,5 +448,122 @@ mod tests {
         assert_eq!(st.tx_period, 9_000_000);
         assert_eq!(st.interface, "eth0");
         assert_eq!(st.source_fp, "eth0");
+    }
+
+    #[test]
+    fn legacy_hkt_utc_plus_8_traffic_dat_preserves_monthly_totals_without_rollover() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("traffic.json");
+        // Realistic non-UTC (UTC+8) legacy cf-probe traffic.dat snapshot:
+        // PERIOD_START = 2026-12-01 00:00:00 +08:00 = 1796054400
+        let raw = concat!(
+            "RX_PREV=50683178873\n",
+            "TX_PREV=50450098457\n",
+            "RX_PERIOD=50674784116\n",
+            "TX_PERIOD=50449931788\n",
+            "LAST_CHECK=1798337875\n",
+            "PERIOD_START=1796054400\n",
+            "INTERFACE=\n"
+        );
+        let state = parse_legacy_traffic_dat(raw);
+        assert_eq!(state.period_start, 1_796_054_400);
+
+        let hkt = FixedOffset::east_opt(8 * 3600).expect("UTC+8");
+        let now_hkt = hkt.with_ymd_and_hms(2026, 12, 27, 10, 20, 0).unwrap();
+        assert_eq!(period_start_ts(&now_hkt, 1), 1_796_054_400);
+
+        let mut ledger = TrafficLedger::from_state(&path, state);
+        let fresh = NetBytes {
+            rx: 50_683_391_129,
+            tx: 50_450_305_984,
+            fingerprint: "eth0".to_owned(),
+        };
+        let (rx_m, tx_m) = ledger.update_at(&fresh, 1, "", &now_hkt);
+        assert_eq!(rx_m, 50_674_784_116 + (50_683_391_129 - 50_683_178_873));
+        assert_eq!(tx_m, 50_449_931_788 + (50_450_305_984 - 50_450_098_457));
+        assert!(rx_m >= 50_674_784_116);
+        assert!(tx_m >= 50_449_931_788);
+    }
+
+    #[test]
+    fn cross_timezone_tolerance_prevents_false_reset_when_utc_process_loads_utc_plus_8_state() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("traffic.json");
+        let legacy_state = TrafficState {
+            rx_prev: 50_683_178_873,
+            tx_prev: 50_450_098_457,
+            rx_period: 50_674_784_116,
+            tx_period: 50_449_931_788,
+            last_check: 1_798_337_875,
+            period_start: 1_796_054_400, // 2026-12-01 00:00:00 +08:00 (28800s ahead of UTC Dec 1)
+            interface: String::new(),
+            source_fp: String::new(),
+        };
+
+        // Running in UTC (offset diff = 28,800s <= 14h tolerance) must NOT wipe monthly totals
+        let now_utc = Utc.with_ymd_and_hms(2026, 12, 27, 2, 20, 0).unwrap();
+        let utc_dec1 = Utc
+            .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(utc_dec1 - legacy_state.period_start, 28_800);
+
+        let mut ledger = TrafficLedger::from_state(&path, legacy_state);
+        let fresh = NetBytes {
+            rx: 50_683_278_873,
+            tx: 50_450_198_457,
+            fingerprint: "eth0".to_owned(),
+        };
+        let (rx_m, tx_m) = ledger.update_at(&fresh, 1, "", &now_utc);
+        assert_eq!(rx_m, 50_674_784_116 + 100_000);
+        assert_eq!(tx_m, 50_449_931_788 + 100_000);
+        assert_eq!(ledger.state().period_start, utc_dec1);
+
+        // Real rollover on Jan 1 (> 30 days later) MUST still reset monthly totals cleanly
+        let next_month_utc = Utc.with_ymd_and_hms(2027, 1, 1, 0, 5, 0).unwrap();
+        let jan_net = NetBytes {
+            rx: 50_683_280_873,
+            tx: 50_450_201_457,
+            fingerprint: "eth0".to_owned(),
+        };
+        let (rx_jan, tx_jan) = ledger.update_at(&jan_net, 1, "", &next_month_utc);
+        assert_eq!(rx_jan, 2_000);
+        assert_eq!(tx_jan, 3_000);
+    }
+
+    #[test]
+    fn utc_minus_8_and_february_reset_day_31_clamping() {
+        let pst = FixedOffset::west_opt(8 * 3600).expect("UTC-8");
+
+        // Non-leap year Feb 2026: reset_day=31 clamps to Mar 1 in actual_reset_date,
+        // so on Feb 20 2026 the active cycle started on Jan 31 00:00:00 -08:00.
+        let feb_non_leap = pst.with_ymd_and_hms(2026, 2, 20, 12, 0, 0).unwrap();
+        let expected_jan31 = pst
+            .with_ymd_and_hms(2026, 1, 31, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(period_start_ts(&feb_non_leap, 31), expected_jan31);
+
+        // Leap year Feb 2028: Feb has 29 days, so reset_day=29 rolls on Feb 29 00:00:00 -08:00,
+        // while reset_day=31 clamps to Mar 1 (so Feb 29 still belongs to Jan 31 cycle).
+        let feb29_leap = pst.with_ymd_and_hms(2028, 2, 29, 1, 0, 0).unwrap();
+        let expected_feb29 = pst
+            .with_ymd_and_hms(2028, 2, 29, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let expected_jan31_2028 = pst
+            .with_ymd_and_hms(2028, 1, 31, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(period_start_ts(&feb29_leap, 29), expected_feb29);
+        assert_eq!(period_start_ts(&feb29_leap, 31), expected_jan31_2028);
+
+        // Mar 1 00:05 -08:00 with reset_day=31 crosses the clamped Feb->Mar 1 boundary
+        let mar1_leap = pst.with_ymd_and_hms(2028, 3, 1, 0, 5, 0).unwrap();
+        let expected_mar1 = pst
+            .with_ymd_and_hms(2028, 3, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(period_start_ts(&mar1_leap, 31), expected_mar1);
     }
 }

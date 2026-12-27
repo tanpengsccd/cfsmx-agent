@@ -5,8 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cfsmx_collect::{parse_legacy_traffic_dat, TrafficLedger, TrafficState};
+use cfsmx_collect::{
+    normalize_migrated_period_start, parse_legacy_traffic_dat, TrafficLedger, TrafficState,
+};
 use cfsmx_protocol::AgentConfig;
+use chrono::Local;
 use tracing::{info, warn};
 use url::Url;
 
@@ -226,7 +229,12 @@ pub fn migrate_matching_legacy(
             )
         })?;
 
-        if let Some(traffic_state) = legacy.traffic.clone() {
+        if let Some(mut traffic_state) = legacy.traffic.clone() {
+            normalize_migrated_period_start(
+                &mut traffic_state,
+                legacy.config.reset_day,
+                &Local::now(),
+            );
             let mut ledger = TrafficLedger::from_state(&target_paths.traffic_file, traffic_state);
             ledger.flush().with_context(|| {
                 format!(

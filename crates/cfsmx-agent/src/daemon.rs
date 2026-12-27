@@ -11,11 +11,13 @@ use cfsmx_collect::{
 };
 use cfsmx_protocol::{
     is_valid_user_agent, parse_remote_config_form, AgentConfig, ClockSnapshot, ConnectionMode,
-    RemoteConfigResponse, TimedMetricSample, UpdatePayload, WssServerFrame,
+    MetricSample, RemoteConfigResponse, TimedMetricSample, UpdatePayload, WssServerFrame,
     AGENT_CONFIG_SCHEMA_VERSION,
 };
-use cfsmx_spool::{CursorStore, SpoolConfig, SpoolStore};
-use chrono::Utc;
+use cfsmx_spool::{
+    CursorStore, DiskSpaceProvider, SpoolConfig, SpoolError, SpoolStore, WriteOutcome,
+};
+use chrono::{DateTime, Local, Utc};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
@@ -160,17 +162,22 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                 let report_due = last_report_at.is_none_or(|t| t.elapsed() >= report_interval);
 
                 if !sample_due && !report_due {
-                    // Live heartbeat idle: run at most 1 low-priority backfill batch if panel is healthy
+                    // Live heartbeat idle: flush any stranded pending samples, then run at most 1 low-priority backfill batch
                     if panel_healthy {
+                        flush_pending_spool(&mut spool, now_utc);
                         let _ = backfill.tick(&cfg, &spool, &mut cursor, now_utc).await;
                     }
                     continue;
                 }
 
-                // 4. Collect host metrics and update monthly traffic ledger
+                // 4. Collect host metrics and update monthly traffic ledger (in local timezone to match cf-probe)
                 let host = collector.collect_host(&cfg.interface);
-                let (monthly_rx, monthly_tx) =
-                    ledger.update_at(&host.net_bytes, cfg.reset_day, &cfg.interface, now_utc);
+                let (monthly_rx, monthly_tx) = ledger.update_at(
+                    &host.net_bytes,
+                    cfg.reset_day,
+                    &cfg.interface,
+                    &Local::now(),
+                );
                 let pcfg = probe_config_from(&cfg);
                 let sample = host.into_metric_sample(
                     monthly_rx,
@@ -298,8 +305,12 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             clock_skew_secs,
                             ..
                         } => {
+                            let was_unhealthy = !panel_healthy;
                             delivered = true;
                             panel_healthy = true;
+                            if was_unhealthy {
+                                flush_pending_spool(&mut spool, now_utc);
+                            }
                             if let Some(skew) = clock_skew_secs {
                                 clock_offset_ms = Some(skew * 1000);
                             }
@@ -315,9 +326,24 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                         }
                         HttpReportOutcome::Retryable { status, reason, .. } => {
                             panel_healthy = false;
-                            warn!(status = ?status, reason = %reason, "live report failed; buffering sample to offline spool");
-                            if let Err(err) = spool.push(sample, now_utc) {
-                                warn!(error = %err, "failed to push sample to offline spool");
+                            warn!(status = ?status, reason = %reason, "live report failed; persisting sample to offline spool");
+                            let mut offline_batch: Vec<MetricSample> = payload
+                                .samples
+                                .into_iter()
+                                .map(|s| s.metrics)
+                                .collect();
+                            offline_batch.push(sample);
+                            match persist_offline_samples(&mut spool, offline_batch, now_utc) {
+                                Ok(WriteOutcome::Flushed(n)) if n > 0 => {
+                                    info!(flushed = n, "persisted offline sample(s) to spool shard");
+                                }
+                                Ok(WriteOutcome::PausedLowDisk) => {
+                                    warn!("offline spool write paused: host free disk below 5% guardrail");
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "failed to persist sample to offline spool");
+                                }
                             }
                         }
                         HttpReportOutcome::Rejected {
@@ -402,7 +428,7 @@ async fn handle_remote_patch(
             &cfg.interface,
             corr.rx_correction,
             corr.tx_correction,
-            Utc::now(),
+            &Local::now(),
         ) {
             warn!(error = %err, "failed applying remote traffic correction");
         } else if let Err(err) = reporter
@@ -434,6 +460,48 @@ fn probe_config_from(cfg: &AgentConfig) -> ProbeConfig {
         node_2: cfg.node_2.clone(),
         node_3: cfg.node_3.clone(),
         node_4: cfg.node_4.clone(),
+    }
+}
+
+/// Pushes offline metric samples into `spool` and immediately flushes them to the daily
+/// `.jsonl.gz` shard so short outages (`< flush_batch_size`) are crash-safe, exportable, and
+/// visible to background backfill without requiring a daemon restart.
+pub fn persist_offline_samples<P: DiskSpaceProvider>(
+    spool: &mut SpoolStore<P>,
+    samples: impl IntoIterator<Item = MetricSample>,
+    now: DateTime<Utc>,
+) -> Result<WriteOutcome, SpoolError> {
+    let mut last_outcome = WriteOutcome::Flushed(0);
+    for sample in samples {
+        last_outcome = spool.push(sample, now)?;
+        if last_outcome == WriteOutcome::PausedLowDisk {
+            return Ok(WriteOutcome::PausedLowDisk);
+        }
+    }
+    if spool.pending_len() > 0 {
+        return spool.flush_at(now);
+    }
+    Ok(last_outcome)
+}
+
+fn flush_pending_spool<P: DiskSpaceProvider>(spool: &mut SpoolStore<P>, now: DateTime<Utc>) {
+    if spool.pending_len() == 0 {
+        return;
+    }
+    match spool.flush_at(now) {
+        Ok(WriteOutcome::Flushed(n)) if n > 0 => {
+            info!(
+                flushed = n,
+                "flushed pending offline spool sample(s) before backfill"
+            );
+        }
+        Ok(WriteOutcome::PausedLowDisk) => {
+            warn!("pending offline spool flush paused: host free disk below 5% guardrail");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, "failed to flush pending offline spool samples");
+        }
     }
 }
 

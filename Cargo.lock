@@ -157,7 +157,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cfsmx-agent"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "anyhow",
  "cfsmx-collect",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "cfsmx-collect"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "cfsmx-protocol",
  "chrono",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "cfsmx-protocol"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "hex",
  "md-5",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "cfsmx-spool"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "cfsmx-protocol",
  "chrono",

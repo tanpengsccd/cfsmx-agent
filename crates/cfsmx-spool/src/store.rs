@@ -583,4 +583,40 @@ mod tests {
         assert_eq!(r1.len(), 1);
         assert!((r1[0].cpu - 22.5).abs() < f64::EPSILON);
     }
+
+    #[test]
+    fn reads_all_samples_across_multiple_single_sample_gzip_member_flushes() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = SpoolConfig::with_defaults(dir.path());
+        assert_eq!(cfg.flush_batch_size, 16);
+        let mut store = SpoolStore::open(cfg).expect("open");
+        let now = Utc.with_ymd_and_hms(2026, 6, 20, 12, 0, 0).unwrap();
+
+        for idx in 0..3 {
+            let ts = Utc
+                .with_ymd_and_hms(2026, 6, 20, 12, idx, 0)
+                .unwrap()
+                .timestamp_millis();
+            let push_out = store
+                .push(sample_at(ts, 10.0 + f64::from(idx)), now)
+                .expect("push");
+            assert_eq!(push_out, WriteOutcome::Buffered);
+            let flush_out = store.flush_at(now).expect("explicit flush");
+            assert_eq!(flush_out, WriteOutcome::Flushed(1));
+        }
+
+        let shards = store.list_shards().expect("list shards");
+        assert_eq!(shards.len(), 1);
+        let samples = store
+            .read_shard_resilient(&shards[0])
+            .expect("read multi-member gzip shard");
+        assert_eq!(
+            samples.len(),
+            3,
+            "MultiGzDecoder must read all 3 appended gzip members"
+        );
+        assert!((samples[0].cpu - 10.0).abs() < f64::EPSILON);
+        assert!((samples[1].cpu - 11.0).abs() < f64::EPSILON);
+        assert!((samples[2].cpu - 12.0).abs() < f64::EPSILON);
+    }
 }

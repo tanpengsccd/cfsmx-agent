@@ -191,23 +191,45 @@ async fn check_panel_http_and_clock(cfg: &AgentConfig) -> DoctorCheck {
         .timeout(Duration::from_secs(6))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
-    let started = Instant::now();
-    // Read-only HEAD request to panel origin so no side effects occur
-    let probe_url = url::Url::parse(&cfg.worker_url).map_or_else(
-        |_| cfg.worker_url.clone(),
-        |mut u| {
-            u.set_path("/");
-            u.set_query(None);
-            u.to_string()
-        },
-    );
 
-    match client
-        .head(&probe_url)
+    // Prefer lightweight read-only GET /api/config (CFSMX returns 200 JSON + Date header),
+    // falling back to GET / if a custom reverse-proxy panel does not expose /api/config.
+    let (config_url, root_url) = match url::Url::parse(&cfg.worker_url) {
+        Ok(u) => {
+            let mut cfg_u = u.clone();
+            cfg_u.set_path("/api/config");
+            cfg_u.set_query(None);
+            let mut root_u = u;
+            root_u.set_path("/");
+            root_u.set_query(None);
+            (cfg_u.to_string(), Some(root_u.to_string()))
+        }
+        Err(_) => (cfg.worker_url.clone(), None),
+    };
+
+    let mut probe_url = config_url;
+    let mut started = Instant::now();
+    let mut result = client
+        .get(&probe_url)
         .header(USER_AGENT, &cfg.ua)
         .send()
-        .await
-    {
+        .await;
+
+    if let Ok(resp) = &result {
+        if matches!(resp.status().as_u16(), 404 | 405) {
+            if let Some(fallback) = root_url {
+                probe_url = fallback;
+                started = Instant::now();
+                result = client
+                    .get(&probe_url)
+                    .header(USER_AGENT, &cfg.ua)
+                    .send()
+                    .await;
+            }
+        }
+    }
+
+    match result {
         Ok(resp) => {
             let rtt = started.elapsed();
             let skew = parse_clock_skew_secs(resp.headers(), rtt);

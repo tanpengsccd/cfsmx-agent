@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use cfsmx_agent::backfill::{BackfillScheduler, BackfillStepOutcome};
 use cfsmx_agent::config_store::read_config;
+use cfsmx_agent::daemon::persist_offline_samples;
 use cfsmx_agent::migrate::migrate_matching_legacy;
 use cfsmx_agent::paths::InstancePaths;
 use cfsmx_agent::transport::{HttpReportOutcome, HttpReporter, WssConnectOutcome, WssSession};
@@ -15,14 +16,16 @@ use cfsmx_agent::updater::{
     apply_atomic_update, build_download_candidates, download_with_failover, lookup_checksum,
     sha256_hex, validate_binary_magic,
 };
-use cfsmx_collect::TrafficLedger;
+use cfsmx_collect::{NetBytes, TrafficLedger};
 use cfsmx_protocol::{
     compute_config_md5, serialize_agent_config, AgentConfig, BackfillRequest, BackfillResponse,
     BackfillTier, ConnectionMode, MetricSample, PingMode, ProbeMetric, UpdatePayload,
     WssServerFrame, AGENT_CONFIG_MD5_HEADER, AGENT_CONFIG_SCHEMA_HEADER, AGENT_SECRET_HEADER,
 };
-use cfsmx_spool::{CursorStore, SpoolConfig, SpoolStore};
-use chrono::{TimeZone, Utc};
+use cfsmx_spool::{
+    export_samples, CursorStore, ExportFormat, ExportOptions, SpoolConfig, SpoolStore, WriteOutcome,
+};
+use chrono::{FixedOffset, TimeZone, Utc};
 use futures_util::{SinkExt, StreamExt};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -582,4 +585,197 @@ async fn updater_mirror_failover_switches_automatically_on_503() {
 
     bad_srv.await.expect("bad srv");
     good_srv.await.expect("good srv");
+}
+
+#[tokio::test]
+async fn single_failed_report_flushes_immediately_exports_and_backfills_without_restart() {
+    cfsmx_agent::init_tls_provider();
+    let dir = tempdir().expect("tempdir");
+    // Use production defaults (flush_batch_size = 16) to prove 1 sample (< 16) is flushed immediately
+    let scfg = SpoolConfig::with_defaults(dir.path());
+    assert_eq!(scfg.flush_batch_size, 16);
+    let mut store = SpoolStore::open(scfg).expect("open spool");
+    let mut cursor = CursorStore::open(dir.path()).expect("open cursor");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        // Request 1: POST /update -> 503 Service Unavailable (triggers offline spool)
+        let (mut sock1, _) = listener.accept().await.expect("accept 1");
+        let mut buf1 = vec![0u8; 8192];
+        let n1 = sock1.read(&mut buf1).await.expect("read 1");
+        assert!(String::from_utf8_lossy(&buf1[..n1]).contains("POST /update HTTP/1.1"));
+        sock1
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            )
+            .await
+            .expect("write 503");
+
+        // Request 2: POST /update -> 204 No Content (panel recovers)
+        let (mut sock2, _) = listener.accept().await.expect("accept 2");
+        let mut buf2 = vec![0u8; 8192];
+        let n2 = sock2.read(&mut buf2).await.expect("read 2");
+        assert!(String::from_utf8_lossy(&buf2[..n2]).contains("POST /update HTTP/1.1"));
+        sock2
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write 204");
+
+        // Request 3: POST /api/agent/backfill -> 200 OK
+        let (mut sock3, _) = listener.accept().await.expect("accept 3");
+        let mut buf3 = vec![0u8; 16_384];
+        let n3 = sock3.read(&mut buf3).await.expect("read 3");
+        let text = String::from_utf8_lossy(&buf3[..n3]);
+        assert!(text.contains("POST /api/agent/backfill HTTP/1.1"));
+        let body_start = text.find("\r\n\r\n").expect("sep") + 4;
+        let req: BackfillRequest =
+            serde_json::from_str(&text[body_start..]).expect("valid backfill json");
+        assert_eq!(req.tier, BackfillTier::History);
+        assert_eq!(req.points.len(), 1);
+        let highest = req
+            .points
+            .last()
+            .map(cfsmx_protocol::BackfillPoint::bucket_ts);
+        let resp_body = serde_json::to_string(&BackfillResponse {
+            ok: true,
+            accepted: 1,
+            deduplicated: 0,
+            highest_bucket_ts: highest,
+            retry_after_sec: Some(20),
+        })
+        .expect("resp json");
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        sock3.write_all(raw.as_bytes()).await.expect("write 200");
+    });
+
+    let reporter = HttpReporter::new();
+    let cfg = AgentConfig {
+        server_id: "srv-single-offline-1".to_owned(),
+        secret: "demo_secret_placeholder".to_owned(),
+        worker_url: format!("http://{addr}/update"),
+        ..AgentConfig::default()
+    };
+
+    // 1. Outage at 12:19:30 UTC: single failed report must flush immediately to disk
+    let outage_time = Utc.with_ymd_and_hms(2026, 6, 20, 12, 19, 30).unwrap();
+    let mut payload = dummy_payload(&cfg);
+    payload.metrics.timestamp = outage_time.timestamp_millis();
+    payload.metrics.cpu = 42.25;
+
+    let out1 = reporter.post_update(&cfg, &payload, None).await;
+    assert!(matches!(
+        out1,
+        HttpReportOutcome::Retryable {
+            status: Some(503),
+            ..
+        }
+    ));
+
+    let write_out = persist_offline_samples(&mut store, [payload.metrics.clone()], outage_time)
+        .expect("persist single offline sample");
+    assert_eq!(write_out, WriteOutcome::Flushed(1));
+    assert_eq!(store.pending_len(), 0);
+    assert_eq!(store.list_shards().expect("shards").len(), 1);
+
+    // 2. Without restarting daemon, a fresh reader (`cfsmx-agent export`) sees the 1 sample on disk
+    let reader_store = SpoolStore::open(SpoolConfig::with_defaults(dir.path())).expect("reopen");
+    let mut exported = Vec::new();
+    let summary = export_samples(
+        &reader_store,
+        &ExportOptions {
+            from: None,
+            to: None,
+            format: ExportFormat::Jsonl,
+        },
+        &mut exported,
+    )
+    .expect("export");
+    assert_eq!(summary.samples_exported, 1);
+    let exported_text = String::from_utf8(exported).expect("utf8");
+    assert!(exported_text.contains("42.25"));
+
+    // 3. Panel recovers after the 10-minute bucket closes (12:20:15 UTC) -> backfill uploads & advances cursor
+    let recover_time = Utc.with_ymd_and_hms(2026, 6, 20, 12, 20, 15).unwrap();
+    let out2 = reporter.post_update(&cfg, &payload, None).await;
+    assert!(matches!(
+        out2,
+        HttpReportOutcome::Accepted { status: 204, .. }
+    ));
+
+    let mut sched = BackfillScheduler::with_cadence(Duration::from_millis(1), 0, 600, 24);
+    let bf_out = sched.tick(&cfg, &store, &mut cursor, recover_time).await;
+    let expected_bucket = Utc
+        .with_ymd_and_hms(2026, 6, 20, 12, 10, 0)
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        bf_out,
+        BackfillStepOutcome::Uploaded {
+            tier: BackfillTier::History,
+            accepted: 1,
+            deduplicated: 0,
+            highest_ts: expected_bucket,
+        }
+    );
+    let reloaded_cursor = CursorStore::open(dir.path()).expect("reload cursor");
+    assert_eq!(
+        reloaded_cursor.current().last_history_bucket_ts,
+        expected_bucket
+    );
+
+    server.await.expect("server");
+}
+
+#[test]
+fn migrated_non_utc_legacy_traffic_dat_retains_monthly_totals_across_first_tick() {
+    let root = tempdir().expect("root");
+    let legacy = root.path().join("cf-probe");
+    fs::create_dir_all(&legacy).expect("mkdir");
+
+    fs::write(
+        legacy.join("config.conf"),
+        "SERVER_ID=\"srv-hkt-01\"\nSECRET=\"demo_secret_placeholder\"\nWORKER_URL=\"https://example.com/update\"\nRESET_DAY=\"1\"\nUA=\"custom-ua\"\nCONNECTION_MODE=\"http\"\n",
+    )
+    .expect("write conf");
+    fs::write(
+        legacy.join("traffic.dat"),
+        "RX_PREV=50683178873\nTX_PREV=50450098457\nRX_PERIOD=50674784116\nTX_PERIOD=50449931788\nLAST_CHECK=1798337875\nPERIOD_START=1796054400\nINTERFACE=\n",
+    )
+    .expect("write traffic.dat");
+
+    let target_dir = tempdir().expect("target");
+    let target_paths = InstancePaths::resolve("")
+        .expect("paths")
+        .with_config_override(&target_dir.path().join("config.conf"));
+
+    let report = migrate_matching_legacy(
+        &[root.path().to_path_buf()],
+        None,
+        Some("https://example.com/update"),
+        &target_paths,
+        false,
+        false,
+    )
+    .expect("migrate")
+    .expect("matched");
+
+    assert_eq!(report.inherited_monthly_rx, 50_674_784_116);
+    assert_eq!(report.inherited_monthly_tx, 50_449_931_788);
+
+    // First daemon tick in UTC+8 preserves all 50.67 GB / 50.45 GB + new delta
+    let mut ledger = TrafficLedger::open(&target_paths.traffic_file).expect("open ledger");
+    let hkt = FixedOffset::east_opt(8 * 3600).expect("UTC+8");
+    let now_hkt = hkt.with_ymd_and_hms(2026, 12, 27, 10, 30, 0).unwrap();
+    let fresh = NetBytes {
+        rx: 50_683_391_129,
+        tx: 50_450_305_984,
+        fingerprint: "eth0".to_owned(),
+    };
+    let (rx_m, tx_m) = ledger.update_at(&fresh, 1, "", &now_hkt);
+    assert!(rx_m >= 50_674_784_116);
+    assert!(tx_m >= 50_449_931_788);
 }

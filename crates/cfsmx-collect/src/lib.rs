@@ -17,4 +17,7 @@ pub use system::{
     is_virtual_interface, normalized_arch, HostSnapshot, MetricsCollector, NetBytes,
     SysinfoCollector,
 };
-pub use traffic::{parse_legacy_traffic_dat, TrafficError, TrafficLedger, TrafficState};
+pub use traffic::{
+    is_within_period_tz_tolerance, normalize_migrated_period_start, parse_legacy_traffic_dat,
+    period_start_ts, TrafficError, TrafficLedger, TrafficState, PERIOD_START_TZ_TOLERANCE_SECS,
+};
