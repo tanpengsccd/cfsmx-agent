@@ -1,6 +1,8 @@
 //! Core probe daemon loop combining WSS + HTTP fallback, offline spool buffering,
 //! rate-limited backfill, monthly traffic ledger, and graceful shutdown flush.
 
+mod startup;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,11 +25,11 @@ use tracing::{debug, info, warn};
 
 use crate::backfill::BackfillScheduler;
 use crate::cli::RunArgs;
-use crate::config_store::{apply_dynamic_patch, read_config, write_config};
+use crate::config_store::apply_dynamic_patch;
 use crate::destination::Destination;
 use crate::paths::InstancePaths;
-use crate::service::apply_cli_overrides;
 use crate::transport::{HttpReportOutcome, HttpReporter, WssConnectOutcome, WssSession};
+use startup::ConfigTarget;
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(20);
 const GPU_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -40,15 +42,8 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
         paths = paths.with_config_override(cfg_override);
     }
 
-    let mut cfg = if paths.config_file.exists() {
-        read_config(&paths.config_file)?
-    } else {
-        AgentConfig::default()
-    };
-    if !cfg.secret.trim().is_empty() || !cfg.worker_url.trim().is_empty() {
-        cfsmx_storage::protect(&paths.config_file)?;
-    }
-    apply_cli_overrides(&mut cfg, &args.common)?;
+    let config_file = paths.config_file.clone();
+    let (mut cfg, config_target) = startup::load(&config_file, &args.common)?;
     if let Some(dir) = &args.common.spool_dir {
         paths.set_cli_spool_dir(dir)?;
     } else if let Some(dir) = &cfg.spool_dir {
@@ -248,13 +243,13 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             );
                         }
                         if let Some(ua) = ack.ua.as_deref() {
-                            maybe_update_ua(&mut cfg, &paths, ua);
+                            maybe_update_ua(&mut cfg, config_target, ua);
                         }
                         if let Some(body) = ack.effective_config_body() {
                             if let Ok(patch) = parse_remote_config_form(body, ack.effective_md5()) {
                                 handle_remote_patch(
                                     &mut cfg,
-                                    &paths,
+                                    config_target,
                                     &mut ledger,
                                     &mut collector,
                                     &http_reporter,
@@ -284,7 +279,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                                     delivered = true;
                                     if let Some(owner) = owner {
                                         registering = Some(owner);
-                                        if let Err(err) = write_config(&paths.config_file, &cfg) {
+                                        if let Err(err) = config_target.save(&cfg) {
                                             warn!(error=%err,"注册配置保存失败，重启后需重新发现节点");
                                         }
                                     }
@@ -341,7 +336,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                     }
                 }
                 if let (None, Some(remote)) = (&registering, registration_response) {
-                    handle_http_remote(&mut cfg, &paths, &mut ledger, &mut collector, &http_reporter, remote).await;
+                    handle_http_remote(&mut cfg, config_target, &mut ledger, &mut collector, &http_reporter, remote).await;
                 }
                 if ledger_retry.is_none() {
                     flush_ledger(&mut ledger, &mut ledger_retry, &mut ledger_warn);
@@ -530,30 +525,30 @@ fn flush_ledger(
 
 async fn handle_http_remote(
     cfg: &mut AgentConfig,
-    paths: &InstancePaths,
+    target: ConfigTarget<'_>,
     ledger: &mut TrafficLedger,
     collector: &mut SysinfoCollector,
     reporter: &HttpReporter,
     remote: RemoteConfigResponse,
 ) {
     if let Some(ua) = remote.ua.as_deref() {
-        maybe_update_ua(cfg, paths, ua);
+        maybe_update_ua(cfg, target, ua);
     }
     if let Some(patch) = remote.patch {
-        handle_remote_patch(cfg, paths, ledger, collector, reporter, patch).await;
+        handle_remote_patch(cfg, target, ledger, collector, reporter, patch).await;
     }
 }
 
 async fn handle_remote_patch(
     cfg: &mut AgentConfig,
-    paths: &InstancePaths,
+    target: ConfigTarget<'_>,
     ledger: &mut TrafficLedger,
     collector: &mut SysinfoCollector,
     reporter: &HttpReporter,
     patch: cfsmx_protocol::DynamicConfigPatch,
 ) {
     apply_dynamic_patch(cfg, &patch);
-    if let Err(err) = write_config(&paths.config_file, cfg) {
+    if let Err(err) = target.save(cfg) {
         warn!(error = %err, "failed to persist synced remote config");
     }
     if let Some(corr) = patch.correction {
@@ -576,11 +571,11 @@ async fn handle_remote_patch(
     }
 }
 
-fn maybe_update_ua(cfg: &mut AgentConfig, paths: &InstancePaths, raw_ua: &str) {
+fn maybe_update_ua(cfg: &mut AgentConfig, target: ConfigTarget<'_>, raw_ua: &str) {
     let trimmed = raw_ua.trim();
     if is_valid_user_agent(trimmed) && cfg.ua != trimmed {
         trimmed.clone_into(&mut cfg.ua);
-        let _ = write_config(&paths.config_file, cfg);
+        let _ = target.save(cfg);
     }
 }
 
@@ -664,6 +659,7 @@ pub fn spawn_signal_shutdown() -> (watch::Sender<bool>, watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_store::write_config;
     use cfsmx_collect::NetBytes;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
