@@ -647,6 +647,8 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
                         "离线分片损坏，仅能恢复完整记录"
                     );
                     if repair {
+                        // Windows 原子替换前须关闭解码器持有的原件句柄。
+                        drop(reader);
                         self.repair_shard(shard, &samples)?;
                     }
                     break;
@@ -901,6 +903,26 @@ mod tests {
             "existing shard should have been evicted"
         );
         assert_eq!(store.list_shards().expect("list").len(), 0);
+    }
+
+    #[test]
+    fn truncated_shard_is_replaced_and_can_be_reopened() -> Result<(), SpoolError> {
+        let dir = tempdir()?;
+        let store = SpoolStore::open(SpoolConfig::with_defaults(dir.path()))?;
+        let sample = sample_at(1_750_000_000_000, 22.5);
+        let path = dir.path().join("2025-06-15.jsonl.gz");
+        let mut bytes = gzip_member(std::slice::from_ref(&sample))?;
+        bytes.truncate(bytes.len() - 5);
+        fs::write(&path, &bytes)?;
+
+        let recovered = store.read_shard_resilient(&store.list_shards()?[0])?;
+        assert_eq!(recovered, [sample]);
+        let backup = fs::read_dir(dir.path().join("corrupt"))?.next().unwrap()?;
+        assert_eq!(fs::read(backup.path())?, bytes);
+        let mut decoded = String::new();
+        MultiGzDecoder::new(fs::File::open(path)?).read_to_string(&mut decoded)?;
+        assert_eq!(decoded.trim(), serde_json::to_string(&recovered[0])?);
+        Ok(())
     }
 
     #[test]

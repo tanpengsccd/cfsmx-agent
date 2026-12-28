@@ -190,6 +190,8 @@ pub fn repair(path: &Path, recovered: &[u8]) -> io::Result<()> {
         temp.as_file().sync_all()?;
         temp.persist_noclobber(&backup).map_err(|err| err.error)?;
     }
+    // 备份已核验或持久化，释放原件以允许 Windows 替换目标。
+    drop(original);
     #[cfg(unix)]
     {
         sync_dir(&dir)?;
