@@ -9,6 +9,9 @@ on:
       - beta
       - main
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -26,6 +29,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -71,6 +76,8 @@ jobs:
             cross_linux: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -96,12 +103,27 @@ jobs:
         shell: bash
         run: |
           "./dist/${{ matrix.asset }}" version
+      # 仅在受信推送上开放主机 PID，PR 只走常规构建与测试。
+      - name: Native amd64 Docker report and restart
+        if: github.event_name == 'push' && github.ref == 'refs/heads/beta' && matrix.target == 'x86_64-unknown-linux-musl'
+        timeout-minutes: 8
+        run: python3 -u .github/scripts/docker_smoke.py amd64 dist/${{ matrix.asset }} "$GITHUB_SHA"
+      - name: Keep beta CI binaries for verification
+        if: github.event_name == 'push' && github.ref == 'refs/heads/beta'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          retention-days: 1
+          if-no-files-found: error
 
   test-and-build-darwin:
     name: Test & Build (macos-latest · darwin-amd64 & darwin-arm64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -126,3 +148,13 @@ jobs:
           cp target/aarch64-apple-darwin/release/cfsmx-agent dist/cfsmx-agent-darwin-arm64
           ls -lh dist/cfsmx-agent-darwin-*
           ./dist/cfsmx-agent-darwin-arm64 version
+      - name: Keep beta CI binaries for verification
+        if: github.event_name == 'push' && github.ref == 'refs/heads/beta'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-darwin
+          path: |
+            dist/cfsmx-agent-darwin-amd64
+            dist/cfsmx-agent-darwin-arm64
+          retention-days: 1
+          if-no-files-found: error
