@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use cfsmx_protocol::metrics::CorrectionAckPayload;
 use cfsmx_protocol::{
-    derive_ws_url, is_valid_user_agent, parse_remote_config_form, AgentConfig,
-    RemoteConfigResponse, UpdatePayload, WssServerFrame, AGENT_AUTO_DISCOVERY_HEADER,
+    derive_ws_url, is_valid_user_agent, parse_remote_config_form, AgentConfig, DynamicConfigPatch,
+    RemoteConfigResponse, UpdatePayload, WssAckFrame, WssServerFrame, AGENT_AUTO_DISCOVERY_HEADER,
     AGENT_AUTO_DISCOVERY_SERVER_ID_HEADER, AGENT_CONFIG_MD5_HEADER, AGENT_CONFIG_SCHEMA_HEADER,
     AGENT_CONFIG_SCHEMA_VERSION, AGENT_FALLBACK_REASON_HEADER, AGENT_SECRET_HEADER,
     AGENT_UA_HEADER, AGENT_VERSION_HEADER, AGENT_WSS_MODE_HEADER, AGENT_WSS_REASON_HEADER,
@@ -18,7 +18,7 @@ use reqwest::StatusCode;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::AGENT_VERSION;
 
@@ -38,7 +38,7 @@ pub enum HttpReportOutcome {
         /// Estimated clock offset (`server_date - local_now`) in seconds, if `Date` header was present.
         clock_skew_secs: Option<i64>,
     },
-    /// Retryable transient failure (network error, `429`, `503`, `5xx`); caller should buffer into spool.
+    /// 网络故障、408、425、429、5xx 或无效响应，交由离线队列恢复。
     Retryable {
         /// Optional HTTP status code (`None` for transport/timeout errors).
         status: Option<u16>,
@@ -53,7 +53,7 @@ pub enum HttpReportOutcome {
         status: u16,
         /// Optional auto-discovery metadata attached even on 404/4xx.
         remote: RemoteConfigResponse,
-        /// Response snippet.
+        /// 仅含状态，不回显响应体。
         reason: String,
     },
 }
@@ -74,11 +74,15 @@ impl HttpReporter {
     /// Creates a new HTTP reporter.
     #[must_use]
     pub fn new() -> Self {
+        Self::try_new().unwrap_or_else(|e| panic!("无法初始化实时上报客户端 {e}"))
+    }
+
+    pub(crate) fn try_new() -> Result<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+            .build()?;
+        Ok(Self { client })
     }
 
     /// Returns a reference to the underlying `reqwest::Client`.
@@ -123,7 +127,7 @@ impl HttpReporter {
                 return HttpReportOutcome::Retryable {
                     status: None,
                     retry_after_secs: None,
-                    reason: format!("network error: {err}"),
+                    reason: err.without_url().to_string(),
                 };
             }
         };
@@ -143,24 +147,13 @@ impl HttpReporter {
         let ua = header_str(&headers, AGENT_UA_HEADER).filter(|v| is_valid_user_agent(v));
         let expected_md5 = header_str(&headers, AGENT_CONFIG_MD5_HEADER);
 
-        let body_text = resp.text().await.unwrap_or_default();
-
-        if status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::SERVICE_UNAVAILABLE
-            || status.is_server_error()
-        {
-            return HttpReportOutcome::Retryable {
-                status: Some(status.as_u16()),
-                retry_after_secs,
-                reason: format!(
-                    "HTTP {}: {}",
-                    status.as_u16(),
-                    truncate_text(&body_text, 160)
-                ),
-            };
-        }
-
-        if !status.is_success() {
+        let retry = || HttpReportOutcome::Retryable {
+            status: Some(status.as_u16()),
+            retry_after_secs,
+            reason: format!("实时上报未确认，HTTP {status}"),
+        };
+        // 错误页可能持续传输、很大或包含凭据。按状态处理，立即释放连接。
+        if status.is_client_error() && !matches!(status.as_u16(), 408 | 425 | 429) {
             return HttpReportOutcome::Rejected {
                 status: status.as_u16(),
                 remote: RemoteConfigResponse {
@@ -171,29 +164,16 @@ impl HttpReporter {
                     wss_mode,
                     wss_reason,
                 },
-                reason: format!(
-                    "HTTP {}: {}",
-                    status.as_u16(),
-                    truncate_text(&body_text, 160)
-                ),
+                reason: format!("HTTP {status}"),
             };
         }
-
-        let trimmed = body_text.trim();
-        let patch = if status == StatusCode::NO_CONTENT
-            || trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("OK")
-            || trimmed == "{}"
-        {
-            None
-        } else {
-            match parse_remote_config_form(trimmed, expected_md5.as_deref()) {
-                Ok(parsed) => Some(parsed),
-                Err(err) => {
-                    warn!(error = %err, "ignored invalid dynamic config payload from server");
-                    None
-                }
-            }
+        let patch = match status {
+            StatusCode::NO_CONTENT => None,
+            StatusCode::OK => match live_reply(resp, expected_md5.as_deref()).await {
+                Ok(patch) => patch,
+                Err(_) => return retry(),
+            },
+            _ => return retry(),
         };
 
         HttpReportOutcome::Accepted {
@@ -430,9 +410,46 @@ impl WssSession {
             .context("WSS read idle timeout")?
     }
 
+    /// 等待本次上报确认。控制帧不确认上报，也不延长总等待时间。
+    pub async fn next_report_ack(&mut self, timeout: Duration) -> Result<WssAckFrame> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut config = None;
+        let mut interval = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            anyhow::ensure!(!remaining.is_zero(), "WSS 确认超时");
+            match self
+                .next_frame(remaining)
+                .await?
+                .context("WSS 未确认就断开")?
+            {
+                WssServerFrame::Ack(hint) if hint.realtime_hint => {
+                    interval = hint.next_wss_report_after_ms;
+                }
+                WssServerFrame::Config(push) => config = Some(push),
+                WssServerFrame::Ack(mut ack) => {
+                    // persisted=false 表示未到写库窗口，仍是有效实时确认。
+                    ack.next_wss_report_after_ms = ack.next_wss_report_after_ms.or(interval);
+                    if let Some(push) = config {
+                        if ack.effective_config_body().is_none()
+                            && (ack.effective_md5().is_none()
+                                || ack.effective_md5() == push.effective_md5())
+                        {
+                            ack.body = push.effective_config_body().map(str::to_owned);
+                            ack.config_md5 = push.effective_md5().map(str::to_owned);
+                        }
+                    }
+                    return Ok(ack);
+                }
+                WssServerFrame::Error(err) => anyhow::bail!("WSS 上报失败，状态 {}", err.code),
+                WssServerFrame::Hello(_) | WssServerFrame::Unknown(_) => {}
+            }
+        }
+    }
+
     /// Closes the WebSocket cleanly.
     pub async fn close(mut self) {
-        let _ = self.ws.close(None).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.ws.close(None)).await;
     }
 }
 
@@ -464,11 +481,49 @@ pub fn parse_clock_skew_secs(headers: &http::HeaderMap, rtt: Duration) -> Option
     Some((estimated_server_ms - local_ms) / 1000)
 }
 
-fn truncate_text(s: &str, max_len: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() <= max_len {
-        trimmed.to_owned()
-    } else {
-        format!("{}...", &trimmed[..max_len])
+// 实时上报和补传的确认格式不同。旧面板允许空体、OK、空对象及简单成功标记。
+async fn live_reply(
+    mut response: reqwest::Response,
+    md5: Option<&str>,
+) -> Result<Option<DynamicConfigPatch>> {
+    const LIMIT: usize = 64 * 1024;
+    let kind = header_str(response.headers(), "Content-Type").unwrap_or_default();
+    let mime = kind
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    anyhow::ensure!(
+        matches!(
+            mime.as_str(),
+            "" | "text/plain" | "application/json" | "application/x-www-form-urlencoded"
+        ),
+        "非协议响应类型"
+    );
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|len| len <= LIMIT as u64),
+        "响应过大"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(bytes.len().saturating_add(chunk.len()) <= LIMIT, "响应过大");
+        bytes.extend_from_slice(&chunk);
     }
+    let text = std::str::from_utf8(&bytes)?.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("OK") {
+        return Ok(None);
+    }
+    if mime == "application/json" || text.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        anyhow::ensure!(
+            value.as_object().is_some_and(serde_json::Map::is_empty)
+                || value.get("ok") == Some(&serde_json::Value::Bool(true)),
+            "无效实时确认"
+        );
+        return Ok(None);
+    }
+    Ok(Some(parse_remote_config_form(text, md5)?))
 }

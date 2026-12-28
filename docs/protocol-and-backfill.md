@@ -18,7 +18,8 @@ This document defines the exact wire compatibility between `cfsmx-agent` (Stage 
   - `Date`: used to estimate clock skew `(server_time - local_time)` in seconds.
   - `204 No Content`: config unchanged.
   - `200 OK` (`application/x-www-form-urlencoded`): dynamic config patch verified against `X-Agent-Config-Md5` before applying. Optional `rx_correction`/`tx_correction` are applied and acknowledged via `{ id, secret, rx_correction, tx_correction }`.
-  - `429` / `503` / `5xx` / network error: sample is buffered into local `cfsmx-spool`.
+  - 旧版 HTTP 200 可返回空体、OK、空对象或布尔值为真的 ok 字段。配置表单须有合法上报周期，有摘要时须匹配。无效 JSON、明确失败、非协议页面、截断或超过 64 KiB 的响应均不确认，也不应用响应头或配置。
+  - HTTP 408、425、429、5xx、网络异常及未确认响应将本批历史样本和最新样本一次写入当前归属的有界队列。其他 4xx 不入队。禁止跟随重定向。实时上报恢复后由后台补传已关闭的桶，沿用下方的独立确认规则。
 
 ### `ConfigMD5` Canonical Serialization
 
@@ -45,6 +46,7 @@ collect_interval={}&report_interval={}&reset_day={}&schema_version={}&custom_ct=
   - `X-Agent-Version: <semver>`
 - Server responds with `101 Switching Protocols` followed by `{"type":"hello","ts":...,"protocol":"update"}`.
 - On `409 Conflict` (`wss_schedule_inactive` / `wss_disabled`), agent smoothly falls back to HTTP POST without error spam.
+- 每次等待上报确认共用 8 秒期限。订阅提示、校正回执、配置推送和未知帧不确认本次上报。普通 ack 中 persisted 为 false 表示本次未触发历史写入，仍算成功。明确失败或超时先切换 HTTP，只有 HTTP 也未确认且可重试时才写一次队列。
 
 ---
 

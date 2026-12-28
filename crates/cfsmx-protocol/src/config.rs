@@ -431,6 +431,12 @@ pub fn parse_remote_config_form(
 
     for (k, v) in url::form_urlencoded::parse(body.trim().as_bytes()) {
         match k.as_ref() {
+            "ok" | "error" => {
+                return Err(ProtocolError::InvalidField {
+                    field: "config",
+                    reason: "unexpected result field".to_owned(),
+                })
+            }
             "collect_interval" => {
                 collect_interval = Some(parse_u32(&v, "collect_interval")?);
             }
@@ -485,7 +491,11 @@ pub fn parse_remote_config_form(
     }
 
     let collect_interval = collect_interval.unwrap_or(0);
-    let report_interval = report_interval.unwrap_or(DEFAULT_REPORT_INTERVAL_SEC);
+    // 面板各代配置均有上报周期。未知文本不能被默认值补全成有效配置。
+    let report_interval = report_interval.ok_or_else(|| ProtocolError::InvalidField {
+        field: "report_interval",
+        reason: "missing report interval".to_owned(),
+    })?;
     if report_interval == 0 {
         return Err(ProtocolError::InvalidField {
             field: "report_interval",

@@ -842,3 +842,164 @@ fn migrated_non_utc_legacy_traffic_dat_retains_monthly_totals_across_first_tick(
     assert!(rx_m >= 50_674_784_116);
     assert!(tx_m >= 50_449_931_788);
 }
+
+async fn live_response(code: u16, headers: &str, body: &str) -> anyhow::Result<HttpReportOutcome> {
+    cfsmx_agent::init_tls_provider();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let cfg = AgentConfig {
+        server_id: "demo".into(),
+        secret: "demo_token_placeholder".into(),
+        worker_url: format!("http://{}/update", listener.local_addr()?),
+        ..Default::default()
+    };
+    let reporter = HttpReporter::new();
+    let payload = dummy_payload(&cfg);
+    let serve = async {
+        let (mut sock, _) = listener.accept().await?;
+        let mut buf = vec![0; 8192];
+        let n = sock.read(&mut buf).await?;
+        assert!(buf[..n].starts_with(b"POST /update "));
+        let response = format!(
+            "HTTP/1.1 {code} Test\r\n{headers}Retry-After: 45\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(response.as_bytes()).await
+    };
+    let (out, sent) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(reporter.post_update(&cfg, &payload, None), serve)
+    })
+    .await?;
+    sent?;
+    Ok(out)
+}
+
+#[tokio::test]
+async fn live_retry_and_permanent_statuses() -> anyhow::Result<()> {
+    assert!(matches!(
+        live_response(307, "Location: /other\r\n", "OK").await?,
+        HttpReportOutcome::Retryable {
+            status: Some(307),
+            ..
+        }
+    ));
+    let mut failures = vec![];
+    for code in [408, 425, 429, 500, 503, 599] {
+        let out = live_response(code, "", "无法处理").await?;
+        if !matches!(out, HttpReportOutcome::Retryable { status: Some(s), retry_after_secs: Some(45), .. } if s == code)
+        {
+            failures.push(code);
+        }
+    }
+    assert!(failures.is_empty(), "未进入暂态分支 {failures:?}");
+    for code in [400, 401, 403, 404, 409, 413, 422] {
+        assert!(
+            matches!(live_response(code, "", "OK").await?, HttpReportOutcome::Rejected {status, ..} if status == code)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_success_contract() -> anyhow::Result<()> {
+    for (code, body) in [
+        (204, ""),
+        (200, "OK"),
+        (200, " ok\n"),
+        (200, ""),
+        (200, "{}"),
+        (200, r#"{"ok":true}"#),
+    ] {
+        assert!(
+            matches!(live_response(code, "", body).await?, HttpReportOutcome::Accepted {remote,..} if remote.patch.is_none()),
+            "{body:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_invalid_bodies() -> anyhow::Result<()> {
+    let mut false_acks = vec![];
+    for body in [
+        "{",
+        r#"{"ok":false}"#,
+        r#"{"ok":"true"}"#,
+        r#"{"error":"denied"}"#,
+        "<html>login</html>",
+        "login=1",
+        "ok=false&report_interval=1",
+        "report_interval=0",
+    ] {
+        if !matches!(
+            live_response(200, "", body).await?,
+            HttpReportOutcome::Retryable { .. }
+        ) {
+            false_acks.push(body);
+        }
+    }
+    assert!(false_acks.is_empty(), "误确认 {false_acks:?}");
+    for (headers, body) in [
+        ("Content-Type: text/html\r\n", "OK"),
+        ("X-Agent-Config-Md5: invalid\r\n", "report_interval=5"),
+        ("Content-Type: application/json\r\n", "report_interval=5"),
+    ] {
+        assert!(matches!(
+            live_response(200, headers, body).await?,
+            HttpReportOutcome::Retryable { .. }
+        ));
+    }
+    assert!(matches!(
+        live_response(200, "", &" ".repeat(100_000)).await?,
+        HttpReportOutcome::Retryable { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_ws_control_frames_do_not_ack_uploads() -> anyhow::Result<()> {
+    cfsmx_agent::init_tls_provider();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let cfg = AgentConfig {
+        worker_url: format!("http://{}/update", listener.local_addr()?),
+        server_id: "demo".into(),
+        secret: "demo_token_placeholder".into(),
+        ..Default::default()
+    };
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await?;
+        let mut ws = tokio_tungstenite::accept_async(sock).await?;
+        ws.send(Message::text(r#"{"type":"hello","protocol":"update"}"#))
+            .await?;
+        for last in [
+            r#"{"type":"ack","persisted":false}"#,
+            r#"{"type":"ack","ok":false}"#,
+        ] {
+            assert!(ws.next().await.unwrap()?.is_text());
+            for text in [
+                r#"{"type":"ack","realtimeHint":true,"nextWssReportAfterMs":3000}"#,
+                r#"{"type":"ack","correction":true}"#,
+                r#"{"type":"config","body":"report_interval=60"}"#,
+                r#"{"type":"notice"}"#,
+                last,
+            ] {
+                ws.send(Message::text(text)).await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let WssConnectOutcome::Connected { mut stream, .. } = WssSession::connect(&cfg).await else {
+        anyhow::bail!("本机 WS 握手失败")
+    };
+    stream.send_update(&dummy_payload(&cfg)).await?;
+    let ack = stream.next_report_ack(Duration::from_secs(2)).await?;
+    assert_eq!(ack.persisted, Some(false));
+    assert_eq!(ack.next_wss_report_after_ms, Some(3000));
+    assert_eq!(ack.effective_config_body(), Some("report_interval=60"));
+    stream.send_update(&dummy_payload(&cfg)).await?;
+    assert!(stream
+        .next_report_ack(Duration::from_secs(2))
+        .await
+        .is_err());
+    server.await??;
+    Ok(())
+}

@@ -11,7 +11,7 @@ use cfsmx_collect::{
 };
 use cfsmx_protocol::{
     is_valid_user_agent, parse_remote_config_form, AgentConfig, ClockSnapshot, ConnectionMode,
-    MetricSample, RemoteConfigResponse, TimedMetricSample, UpdatePayload, WssServerFrame,
+    MetricSample, RemoteConfigResponse, TimedMetricSample, UpdatePayload,
     AGENT_CONFIG_SCHEMA_VERSION,
 };
 use cfsmx_spool::{
@@ -68,7 +68,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
     let (mut spool, mut ledger) = open_storage(&paths, &destination)?;
     let mut prober = TargetProber::new();
     let mut ip_cache = PublicIpCache::new(&cfg.ua);
-    let http_reporter = HttpReporter::new();
+    let http_reporter = HttpReporter::try_new()?;
     let (mut backfill_tx, backfill_rx) = watch::channel(None);
     let mut worker = tokio::spawn(backfill_worker(spool.reader(), backfill_rx));
     let mut registering = None;
@@ -240,67 +240,35 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             dead.close().await;
                         }
                         wss_retry_after = Some(now_inst + Duration::from_secs(60));
-                    } else {
-                        match ws.next_frame(Duration::from_secs(8)).await {
-                            Ok(Some(WssServerFrame::Ack(ack))) => {
-                                delivered = true;
-                                if let Some(next_ms) = ack.next_wss_report_after_ms {
-                                    wss_dynamic_interval = Some(
-                                        Duration::from_millis(next_ms.clamp(1_000, 300_000) as u64),
-                                    );
-                                }
-                                if let Some(ua) = ack.ua.as_deref() {
-                                    maybe_update_ua(&mut cfg, &paths, ua);
-                                }
-                                if let Some(body) = ack.effective_config_body() {
-                                    if let Ok(patch) = parse_remote_config_form(body, ack.effective_md5()) {
-                                        handle_remote_patch(
-                                            &mut cfg,
-                                            &paths,
-                                            &mut ledger,
-                                            &mut collector,
-                                            &http_reporter,
-                                            patch,
-                                        )
-                                        .await;
-                                    }
-                                }
-                            }
-                            Ok(Some(WssServerFrame::Error(err_frame))) => {
-                                warn!(code = err_frame.code, error = %err_frame.error, "WSS error frame received");
-                                if let Some(dead) = wss_session.take() {
-                                    dead.close().await;
-                                }
-                                wss_retry_after = Some(now_inst + Duration::from_secs(120));
-                            }
-                            Ok(Some(WssServerFrame::Config(cfg_frame))) => {
-                                delivered = true;
-                                if let Some(body) = cfg_frame.effective_config_body() {
-                                    if let Ok(patch) =
-                                        parse_remote_config_form(body, cfg_frame.effective_md5())
-                                    {
-                                        handle_remote_patch(
-                                            &mut cfg,
-                                            &paths,
-                                            &mut ledger,
-                                            &mut collector,
-                                            &http_reporter,
-                                            patch,
-                                        )
-                                        .await;
-                                    }
-                                }
-                            }
-                            Ok(Some(WssServerFrame::Hello(_) | WssServerFrame::Unknown(_))) => {
-                                delivered = true;
-                            }
-                            Ok(None) | Err(_) => {
-                                if let Some(dead) = wss_session.take() {
-                                    dead.close().await;
-                                }
-                                wss_retry_after = Some(now_inst + Duration::from_secs(60));
+                    } else if let Ok(ack) = ws.next_report_ack(Duration::from_secs(8)).await {
+                        delivered = true;
+                        if let Some(next_ms) = ack.next_wss_report_after_ms {
+                            wss_dynamic_interval = Some(
+                                Duration::from_millis(next_ms.clamp(1_000, 300_000) as u64),
+                            );
+                        }
+                        if let Some(ua) = ack.ua.as_deref() {
+                            maybe_update_ua(&mut cfg, &paths, ua);
+                        }
+                        if let Some(body) = ack.effective_config_body() {
+                            if let Ok(patch) = parse_remote_config_form(body, ack.effective_md5()) {
+                                handle_remote_patch(
+                                    &mut cfg,
+                                    &paths,
+                                    &mut ledger,
+                                    &mut collector,
+                                    &http_reporter,
+                                    patch,
+                                )
+                                .await;
                             }
                         }
+                    } else {
+                        warn!("WSS 上报未确认，切换 HTTP");
+                        if let Some(dead) = wss_session.take() {
+                            dead.close().await;
+                        }
+                        wss_retry_after = Some(now_inst + Duration::from_secs(60));
                     }
                 }
 

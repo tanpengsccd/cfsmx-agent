@@ -147,6 +147,12 @@ impl WssServerFrame {
             .to_owned();
         match frame_type.as_str() {
             "hello" => Ok(Self::Hello(serde_json::from_value(value)?)),
+            "ack" if value.get("ok").is_some_and(|v| v != true) => {
+                Ok(Self::Error(serde_json::from_value(value)?))
+            }
+            "ack" if value.get("correction") == Some(&Value::Bool(true)) => {
+                Ok(Self::Unknown(frame_type))
+            }
             "ack" => Ok(Self::Ack(serde_json::from_value(value)?)),
             "config" | "remote_config" => Ok(Self::Config(serde_json::from_value(value)?)),
             "error" => Ok(Self::Error(serde_json::from_value(value)?)),
