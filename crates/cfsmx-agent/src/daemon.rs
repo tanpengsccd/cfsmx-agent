@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 use crate::backfill::BackfillScheduler;
 use crate::cli::RunArgs;
 use crate::config_store::{apply_dynamic_patch, read_config, write_config};
+use crate::destination::Destination;
 use crate::paths::InstancePaths;
 use crate::service::apply_cli_overrides;
 use crate::transport::{HttpReportOutcome, HttpReporter, WssConnectOutcome, WssSession};
@@ -62,16 +63,15 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
     }
 
     let mut collector = SysinfoCollector::new();
-    let mut ledger = TrafficLedger::open_for_collection(&paths.traffic_file);
-    let mut spool = SpoolStore::open(SpoolConfig::with_defaults(&paths.spool_dir))?;
-    if let Err(err) = spool.protect_shards() {
-        warn!(error = %err, "旧分片权限修复失败，请检查文件归属和链接");
-    }
+    inspect_unbound_files(&paths)?;
+    let destination = Destination::from_config(&cfg).unwrap_or_else(Destination::unassigned);
+    let (mut spool, mut ledger) = open_storage(&paths, &destination)?;
     let mut prober = TargetProber::new();
     let mut ip_cache = PublicIpCache::new(&cfg.ua);
     let http_reporter = HttpReporter::new();
-    let (backfill_tx, backfill_rx) = watch::channel(None);
-    let worker = tokio::spawn(backfill_worker(spool.reader(), backfill_rx));
+    let (mut backfill_tx, backfill_rx) = watch::channel(None);
+    let mut worker = tokio::spawn(backfill_worker(spool.reader(), backfill_rx));
+    let mut registering = None;
     let mut ledger_retry = None;
     let mut ledger_warn = None;
 
@@ -90,9 +90,8 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
 
     info!(
         service = %paths.service_name,
-        worker_url = %cfg.worker_url,
         mode = %cfg.connection_mode,
-        spool_dir = %paths.spool_dir.display(),
+        spool_dir = %spool.config().dir.display(),
         "cfsmx-agent started"
     );
 
@@ -129,7 +128,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                 }
 
                 // 3. Determine collection & report cadence
-                let prefer_wss = cfg.connection_mode == ConnectionMode::Auto
+                let prefer_wss = registering.is_none() && cfg.connection_mode == ConnectionMode::Auto
                     && !cfg.server_id.is_empty();
                 if prefer_wss
                     && wss_session.is_none()
@@ -233,6 +232,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                 };
 
                 let mut delivered = false;
+                let mut registration_response = None;
                 if let Some(ws) = wss_session.as_mut() {
                     if let Err(err) = ws.send_update(&payload).await {
                         warn!(error = %err, "WSS send failed; dropping WSS session and falling back to HTTP");
@@ -311,22 +311,25 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             clock_skew_secs,
                             ..
                         } => {
-                            delivered = true;
-                            if let Some(skew) = clock_skew_secs {
-                                clock_offset_ms = Some(skew * 1000);
+                            match register(&mut cfg, &remote) {
+                                Ok(owner) => {
+                                    delivered = true;
+                                    if let Some(owner) = owner {
+                                        registering = Some(owner);
+                                        if let Err(err) = write_config(&paths.config_file, &cfg) {
+                                            warn!(error=%err,"注册配置保存失败，重启后需重新发现节点");
+                                        }
+                                    }
+                                    if let Some(skew) = clock_skew_secs {
+                                        clock_offset_ms = Some(skew * 1000);
+                                    }
+                                    registration_response = Some(remote);
+                                }
+                                Err(err) => warn!(error=%err, "忽略归属异常的注册响应"),
                             }
-                            handle_http_remote(
-                                &mut cfg,
-                                &paths,
-                                &mut ledger,
-                                &mut collector,
-                                &http_reporter,
-                                remote,
-                            )
-                            .await;
                         }
-                        HttpReportOutcome::Retryable { status, reason, .. } => {
-                            warn!(status = ?status, reason = %reason, "live report failed; persisting sample to offline spool");
+                        HttpReportOutcome::Retryable { status, .. } => {
+                            warn!(status = ?status, "live report failed; persisting sample to offline spool");
                             let mut offline_batch: Vec<MetricSample> = payload
                                 .samples
                                 .into_iter()
@@ -346,22 +349,32 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                                 }
                             }
                         }
-                        HttpReportOutcome::Rejected {
-                            status,
-                            remote,
-                            reason,
-                        } => {
-                            if let Some(new_id) = remote.auto_discovery_server_id {
-                                if !new_id.is_empty() && cfg.server_id.is_empty() {
-                                    cfg.server_id = new_id;
-                                    let _ = write_config(&paths.config_file, &cfg);
-                                }
-                            }
-                            warn!(status, reason = %reason, "server rejected report");
+                        HttpReportOutcome::Rejected { status, .. } => {
+                            warn!(status, "面板拒绝实时上报，保留现有节点归属");
                         }
                     }
                 }
 
+                if let Some(owner) = &registering {
+                    match bind_registration(&paths, owner, &mut spool, &mut ledger, now_utc) {
+                        Ok((next_spool, next_ledger)) => {
+                            worker.abort();
+                            let _ = worker.await;
+                            spool = next_spool;
+                            ledger = next_ledger;
+                            registering = None;
+                            ledger_retry = None;
+                            ledger_warn = None;
+                            let (tx, rx) = watch::channel(None);
+                            backfill_tx = tx;
+                            worker = tokio::spawn(backfill_worker(spool.reader(), rx));
+                        }
+                        Err(err) => warn!(error=%err,"注册数据绑定失败，保留原样本并重试"),
+                    }
+                }
+                if let (None, Some(remote)) = (&registering, registration_response) {
+                    handle_http_remote(&mut cfg, &paths, &mut ledger, &mut collector, &http_reporter, remote).await;
+                }
                 if ledger_retry.is_none() {
                     flush_ledger(&mut ledger, &mut ledger_retry, &mut ledger_warn);
                 }
@@ -370,7 +383,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                 }
                 // 每秒上报也能触发补传。故障时暂停，恢复后即刻唤醒，最多一个在途批次。
                 backfill_tx.send_if_modified(|active| {
-                    let next = (delivered && spool.pending_len() == 0).then_some(&cfg);
+                    let next = (delivered && registering.is_none() && spool.pending_len() == 0).then_some(&cfg);
                     if active.as_ref() == next {
                         return false;
                     }
@@ -396,6 +409,99 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
         warn!(error = %err, "failed to flush offline spool during shutdown");
     }
     Ok(())
+}
+
+// 旧目录可能曾由多个节点共用。保留原文件供导出和人工核对，绝不自动认领。
+fn inspect_unbound_files(paths: &InstancePaths) -> Result<()> {
+    let legacy = SpoolStore::open(SpoolConfig::with_defaults(&paths.spool_dir))?;
+    if !legacy.list_shards()?.is_empty() || paths.spool_dir.join("cursor.json").exists() {
+        warn!("发现无归属旧分片或游标，已隔离。请用 export --spool-dir 导出核对后恢复");
+    }
+    if let Err(err) = legacy.protect_shards() {
+        warn!(error=%err,"旧分片权限修复失败，请检查文件归属和链接");
+    }
+    for path in [
+        &paths.traffic_file,
+        &paths.traffic_file.with_extension("json.bak"),
+    ] {
+        if path.exists() {
+            warn!("发现无归属旧月账，保留原文件。请核对并按实例恢复，或校正月流量");
+            if let Err(err) = cfsmx_storage::protect(path) {
+                warn!(error=%err,"旧账本权限修复失败，请检查文件归属和链接");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_storage(paths: &InstancePaths, owner: &Destination) -> Result<(SpoolStore, TrafficLedger)> {
+    let spool = owner.open_spool(SpoolConfig::with_defaults(&paths.spool_dir))?;
+    if let Err(err) = spool.protect_shards() {
+        warn!(error=%err,"实例分片权限修复失败，请检查文件归属和链接");
+    }
+    let ledger = TrafficLedger::open_for_collection(&owner.traffic_file(&paths.traffic_file));
+    Ok((spool, ledger))
+}
+
+// 本进程首次成功发现节点后立即固定身份。落盘暂时失败时也不得再次认领到另一个 ID。
+fn register(cfg: &mut AgentConfig, remote: &RemoteConfigResponse) -> Result<Option<Destination>> {
+    let Some(id) = remote.auto_discovery_server_id.as_deref() else {
+        return Ok(None);
+    };
+    let id = id.trim();
+    anyhow::ensure!(!id.is_empty(), "注册响应节点为空");
+    if !cfg.server_id.trim().is_empty() {
+        anyhow::ensure!(
+            id == cfg.server_id.trim(),
+            "响应节点与已绑定节点不一致，忽略配置和校正"
+        );
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        matches!(
+            remote.auto_discovery_status.as_deref(),
+            None | Some("created" | "reused")
+        ),
+        "未确认注册成功"
+    );
+    id.clone_into(&mut cfg.server_id);
+    Ok(Destination::from_config(cfg))
+}
+
+fn bind_registration(
+    paths: &InstancePaths,
+    owner: &Destination,
+    spool: &mut SpoolStore,
+    ledger: &mut TrafficLedger,
+    now: DateTime<Utc>,
+) -> Result<(SpoolStore, TrafficLedger)> {
+    anyhow::ensure!(
+        spool
+            .partition()
+            .is_some_and(|key| key.starts_with("pending-")),
+        "拒绝变更已有节点归属"
+    );
+    if spool.pending_len() > 0 {
+        spool.flush_at(now)?;
+    }
+    ledger.flush()?;
+    let dir = owner.spool_dir(&paths.spool_dir);
+    let path = owner.traffic_file(&paths.traffic_file);
+    // 同一次注册的离线样本可整体归入空目标，绝不覆盖已有游标或拼接未知历史。
+    if !dir.try_exists()? {
+        std::fs::rename(&spool.config().dir, &dir)?;
+        #[cfg(unix)]
+        std::fs::File::open(&paths.spool_dir)?.sync_all()?;
+    } else if spool.config().dir.try_exists()? && !spool.list_shards()?.is_empty() {
+        warn!("目标已存在，注册前分片保留在本次 pending 目录，请核对后恢复");
+    }
+    let (next, mut saved) = open_storage(paths, owner)?;
+    if !path.try_exists()? && !path.with_extension("json.bak").try_exists()? {
+        saved = TrafficLedger::from_state(&path, ledger.state().clone());
+    } else if ledger.state().rx_period != 0 || ledger.state().tx_period != 0 {
+        warn!("沿用已绑定月账，注册前月账保留在 pending 账本，请核对");
+    }
+    Ok((next, saved))
 }
 
 // 网络响应不阻塞下一轮实时心跳，扫描由调度器交给阻塞线程池。
@@ -462,13 +568,6 @@ async fn handle_http_remote(
     reporter: &HttpReporter,
     remote: RemoteConfigResponse,
 ) {
-    if let Some(new_id) = remote.auto_discovery_server_id {
-        if !new_id.is_empty() && cfg.server_id != new_id {
-            info!(server_id = %new_id, status = ?remote.auto_discovery_status, "bound auto-discovered server_id");
-            cfg.server_id = new_id;
-            let _ = write_config(&paths.config_file, cfg);
-        }
-    }
     if let Some(ua) = remote.ua.as_deref() {
         maybe_update_ua(cfg, paths, ua);
     }
@@ -602,6 +701,141 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
+    fn counters(rx: u64) -> NetBytes {
+        NetBytes {
+            rx,
+            tx: rx * 2,
+            fingerprint: "demo".into(),
+        }
+    }
+
+    #[test]
+    fn first_registration_preserves_this_runs_samples_without_rebinding() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths =
+            InstancePaths::resolve("")?.with_config_override(&dir.path().join("config.conf"));
+        let mut cfg = AgentConfig {
+            worker_url: "https://example.com/update".into(),
+            ..AgentConfig::default()
+        };
+        let mut response = RemoteConfigResponse {
+            patch: None,
+            ua: None,
+            wss_mode: None,
+            wss_reason: None,
+            auto_discovery_status: Some("failed".into()),
+            auto_discovery_server_id: Some("demo-a".into()),
+        };
+        assert!(register(&mut cfg, &response).is_err());
+        assert_eq!(cfg.server_id, "");
+        let pending = Destination::unassigned();
+        let (mut spool, mut ledger) = open_storage(&paths, &pending)?;
+        let now = Utc::now();
+        spool.push(
+            MetricSample {
+                timestamp: now.timestamp_millis(),
+                ..Default::default()
+            },
+            now,
+        )?;
+        ledger.update_at(&counters(1), 1, "", &now);
+        ledger.update_at(&counters(11), 1, "", &now);
+        response.auto_discovery_status = Some("created".into());
+        let owner = register(&mut cfg, &response)?.unwrap();
+        response.auto_discovery_server_id = Some("demo-b".into());
+        assert!(register(&mut cfg, &response).is_err());
+        assert_eq!(cfg.server_id, "demo-a");
+        let (mut bound, mut saved) =
+            bind_registration(&paths, &owner, &mut spool, &mut ledger, now)?;
+        assert_eq!(bound.list_shards()?.len(), 1);
+        assert!(bind_registration(&paths, &owner, &mut bound, &mut saved, now).is_err());
+        assert_eq!(saved.update_at(&counters(21), 1, "", &now), (20, 40));
+        saved.flush()?;
+        assert_eq!(open_storage(&paths, &owner)?.1.state(), saved.state());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_data_is_preserved_with_warnings_and_months_are_isolated() -> Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let paths =
+            InstancePaths::resolve("")?.with_config_override(&dir.path().join("config.conf"));
+        let old = cfsmx_collect::TrafficState {
+            rx_period: 100,
+            tx_period: 200,
+            ..Default::default()
+        };
+        let mut legacy = TrafficLedger::from_state(&paths.traffic_file, old.clone());
+        legacy.flush()?;
+        let original = fs::read(&paths.traffic_file)?;
+        CursorStore::open(&paths.spool_dir)?.advance_history(1)?;
+        let log = dir.path().join("warnings");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(fs::File::create(&log)?)
+            .finish();
+        let _scope = tracing::subscriber::set_default(subscriber);
+        inspect_unbound_files(&paths)?;
+        let now = Utc::now();
+        let mut cfg = AgentConfig {
+            worker_url: "https://example.com/update".into(),
+            secret: "demo_token_placeholder".into(),
+            ..Default::default()
+        };
+        for (id, base, rx) in [("demo-a", 10, 0), ("demo-b", 200, 0), ("demo-a", 30, 10)] {
+            id.clone_into(&mut cfg.server_id);
+            let owner = Destination::from_config(&cfg).unwrap();
+            write_config(&paths.config_file, &cfg)?;
+            let cli = InstancePaths::for_command("", Some(&paths.config_file), None)?;
+            assert_eq!(cli.traffic_file, owner.traffic_file(&paths.traffic_file));
+            let (store, mut ledger) = open_storage(&paths, &owner)?;
+            assert_eq!(cli.spool_dir, store.config().dir);
+            assert_eq!(ledger.state().rx_period, rx);
+            ledger.update_at(&counters(base), 1, "", &now);
+            ledger.update_at(&counters(base + 10), 1, "", &now);
+            ledger.flush()?;
+            assert_eq!(ledger.state().rx_period, if rx == 0 { 10 } else { 30 });
+            assert_eq!(
+                CursorStore::open(&cli.spool_dir)?
+                    .current()
+                    .last_history_bucket_ts,
+                0
+            );
+            cfg.secret.push_str("_rotated");
+            cfg.ua.push_str("-updated");
+            cfg.report_interval += 1;
+            assert_eq!(Destination::from_config(&cfg), Some(owner));
+        }
+        assert_eq!(fs::read(&paths.traffic_file)?, original);
+        let owner = Destination::from_config(&cfg).unwrap();
+        cfg.backfill_url = "https://example.com/another".into();
+        let changed = Destination::from_config(&cfg).unwrap();
+        assert_ne!(changed, owner);
+        let new_path = changed.traffic_file(&paths.traffic_file);
+        // 模拟操作员确认归属后导入无法判断账期的旧格式。
+        fs::write(&new_path, serde_json::to_vec(&old)?)?;
+        let mut imported = open_storage(&paths, &changed)?.1;
+        assert_eq!(imported.update_at(&counters(10), 1, "", &now), (100, 200));
+        imported.flush()?;
+        let snapshot: serde_json::Value = serde_json::from_slice(&fs::read(&new_path)?)?;
+        assert_eq!(snapshot["unresolved"], serde_json::to_value(old)?);
+        let log = fs::read_to_string(log)?;
+        for text in ["无归属旧分片", "无归属旧月账", "无法还原旧账期"] {
+            assert!(log.contains(text), "{log}");
+        }
+        for text in ["demo_token_placeholder", "demo-a", "demo-b", "example.com"] {
+            assert!(!log.contains(text));
+            assert!(!new_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(text));
+        }
+        Ok(())
+    }
+
     #[test]
     fn ledger_unavailable_on_start_retries_without_reset_or_double_count() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -640,7 +874,6 @@ mod tests {
     async fn offline_reconnect_and_live_update_during_slow_backfill() -> Result<()> {
         crate::init_tls_provider();
         let dir = tempfile::tempdir()?;
-        let mut spool = SpoolStore::open(SpoolConfig::with_defaults(dir.path()))?;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let cfg = AgentConfig {
             worker_url: format!("http://{}/update", listener.local_addr()?),
@@ -648,6 +881,9 @@ mod tests {
             server_id: "demo".into(),
             ..Default::default()
         };
+        let mut spool = Destination::from_config(&cfg)
+            .unwrap()
+            .open_spool(SpoolConfig::with_defaults(dir.path()))?;
         let (tx, rx) = watch::channel(None);
         let worker = tokio::spawn(backfill_worker(spool.reader(), rx));
         let now = Utc::now();
@@ -693,7 +929,7 @@ mod tests {
         .await?;
         sent?;
         assert!(matches!(result, HttpReportOutcome::Accepted { .. }));
-        assert!(!dir.path().join("cursor.json").exists());
+        assert!(!spool.config().dir.join("cursor.json").exists());
         tx.send(Some(cfg))?;
         let ack =
             serde_json::json!({"ok":true,"accepted":1,"deduplicated":0,"highest_bucket_ts":ts})
@@ -709,7 +945,7 @@ mod tests {
         drop(tx);
         timeout(Duration::from_secs(5), worker).await??;
         assert_eq!(
-            CursorStore::open(dir.path())?
+            CursorStore::open(&spool.config().dir)?
                 .current()
                 .last_history_bucket_ts,
             ts

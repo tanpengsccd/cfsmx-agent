@@ -75,6 +75,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             println!("Binary   : {}", paths.binary_file.display());
             println!("Config   : {}", paths.config_file.display());
             println!("Spool    : {}", paths.spool_dir.display());
+            println!("Traffic  : {}", paths.traffic_file.display());
             if let Ok(cfg) = read_config(&paths.config_file) {
                 println!(
                     "ServerID : {}",
@@ -84,7 +85,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                         &cfg.server_id
                     }
                 );
-                println!("PanelURL : {}", cfg.worker_url);
+                if let Ok(panel) = url::Url::parse(&cfg.worker_url) {
+                    println!("PanelURL : {}", panel.origin().ascii_serialization());
+                }
                 println!("Mode     : {}", cfg.connection_mode);
             }
             Ok(())

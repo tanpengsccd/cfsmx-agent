@@ -1,6 +1,7 @@
 //! 实际本机 HTTP、磁盘故障与灰度升级回归。
 
 use cfsmx_agent::backfill::{BackfillScheduler, BackfillStepOutcome};
+use cfsmx_agent::destination::Destination;
 use cfsmx_agent::paths::InstancePaths;
 use cfsmx_collect::{NetBytes, TrafficLedger};
 use cfsmx_protocol::{AgentConfig, BackfillRequest, BackfillTier, MetricSample};
@@ -81,7 +82,11 @@ fn ack(count: usize, dedup: usize, highest: i64) -> String {
 async fn strict_ack_and_idempotent_replay() {
     let dir = tempdir().expect("temp");
     let now = instant();
-    let mut store = SpoolStore::open(SpoolConfig::with_defaults(dir.path())).expect("store");
+    let (listener, cfg) = panel().await.expect("本机 HTTP");
+    let mut store = Destination::from_config(&cfg)
+        .unwrap()
+        .open_spool(SpoolConfig::with_defaults(dir.path()))
+        .expect("store");
     for mins in [10, 20, 15] {
         store
             .push(sample(now - TimeDelta::minutes(mins)), now)
@@ -89,7 +94,6 @@ async fn strict_ack_and_idempotent_replay() {
     }
     store.flush_at(now).expect("flush");
     let high = (now - TimeDelta::minutes(10)).timestamp_millis();
-    let (listener, cfg) = panel().await.expect("本机 HTTP");
     let invalid = vec![
         String::new(),
         "{".into(),
@@ -115,7 +119,7 @@ async fn strict_ack_and_idempotent_replay() {
         }
     });
     for i in 0..=n {
-        let mut cursor = CursorStore::open(dir.path()).expect("cursor");
+        let mut cursor = CursorStore::open(&store.config().dir).expect("cursor");
         let event = BackfillScheduler::new()
             .tick(&cfg, &store, &mut cursor, now)
             .await;
@@ -125,7 +129,7 @@ async fn strict_ack_and_idempotent_replay() {
                 "bad response {i}: {event:?}"
             );
             assert_eq!(cursor.current().last_history_bucket_ts, 0);
-            assert!(!dir.path().join("cursor.json").exists());
+            assert!(!store.config().dir.join("cursor.json").exists());
         } else {
             assert!(matches!(
                 event,
@@ -300,9 +304,10 @@ async fn large_shard_idle_then_append_rotate_close_and_age() {
     let now = instant();
     let mut scfg = SpoolConfig::with_defaults(dir.path());
     scfg.flush_batch_size = 20_000;
-    let mut spool = SpoolStore::open(scfg.clone()).expect("store");
-    let mut cursor = CursorStore::open(dir.path()).expect("cursor");
     let (listener, cfg) = panel().await.expect("本机 HTTP");
+    let owner = Destination::from_config(&cfg).unwrap();
+    let mut spool = owner.open_spool(scfg.clone()).expect("store");
+    let mut cursor = CursorStore::open(&spool.config().dir).expect("cursor");
     for i in 0..10_000 {
         let mut point = sample(now + TimeDelta::milliseconds(i));
         point.net_rx = i as u64;
@@ -330,7 +335,7 @@ async fn large_shard_idle_then_append_rotate_close_and_age() {
     assert_eq!(sched.shard_reads(), 1, "空闲重复读取");
     eprintln!("10000 samples, cold {cold:?}, 12 idle ticks {idle:?}");
     assert!(idle < cold * 4, "repeated decode");
-    let mut writer = SpoolStore::open(scfg).expect("external writer");
+    let mut writer = owner.open_spool(scfg).expect("external writer");
     writer
         .push(sample(now + TimeDelta::seconds(50)), now)
         .expect("push");
@@ -407,13 +412,16 @@ async fn large_shard_idle_then_append_rotate_close_and_age() {
 #[tokio::test]
 async fn permanent_and_transient_errors_are_panel_scoped() {
     let dir = tempdir().expect("temp");
-    let mut spool = SpoolStore::open(SpoolConfig::with_defaults(dir.path())).expect("store");
+    let (listener, cfg) = panel().await.expect("本机 HTTP");
+    let mut spool = Destination::from_config(&cfg)
+        .unwrap()
+        .open_spool(SpoolConfig::with_defaults(dir.path()))
+        .expect("store");
     let now = instant();
     let point = now - TimeDelta::minutes(10);
     spool.push(sample(point), now).expect("push");
     spool.flush_at(now).expect("flush");
-    let mut cursor = CursorStore::open(dir.path()).expect("cursor");
-    let (listener, cfg) = panel().await.expect("本机 HTTP");
+    let mut cursor = CursorStore::open(&spool.config().dir).expect("cursor");
     let (second, other) = panel().await.expect("本机 HTTP");
     let host = tokio::spawn(async move {
         for code in [400, 401, 403, 422, 404, 405, 408, 429, 503] {
@@ -451,8 +459,17 @@ async fn permanent_and_transient_errors_are_panel_scoped() {
         assert_eq!(cursor.current().last_history_bucket_ts, 0);
         last = scheduler;
     }
+    let mut second_spool = Destination::from_config(&other)
+        .unwrap()
+        .open_spool(SpoolConfig::with_defaults(dir.path()))
+        .expect("store");
+    second_spool
+        .write_batch_at([sample(point)], now)
+        .expect("write");
+    let mut second_cursor = CursorStore::open(&second_spool.config().dir).expect("cursor");
     assert!(matches!(
-        last.tick(&other, &spool, &mut cursor, now).await,
+        last.tick(&other, &second_spool, &mut second_cursor, now)
+            .await,
         BackfillStepOutcome::Uploaded { .. }
     ));
     host.await.expect("host");
@@ -462,13 +479,15 @@ async fn permanent_and_transient_errors_are_panel_scoped() {
 async fn retries_replay_only_the_first_uncommitted_bucket() -> anyhow::Result<()> {
     let root = tempdir()?;
     let now = instant();
-    let mut spool = SpoolStore::open(SpoolConfig::with_defaults(root.path()))?;
-    let mut cursor = CursorStore::open(root.path())?;
+    let (listener, cfg) = panel().await?;
+    let mut spool = Destination::from_config(&cfg)
+        .unwrap()
+        .open_spool(SpoolConfig::with_defaults(root.path()))?;
+    let mut cursor = CursorStore::open(&spool.config().dir)?;
     for mins in [10, 20] {
         spool.push(sample(now - TimeDelta::minutes(mins)), now)?;
     }
     spool.flush_at(now)?;
-    let (listener, cfg) = panel().await?;
     let first = (now - TimeDelta::minutes(20)).timestamp_millis();
     let host = tokio::spawn(async move {
         for (i, code) in [422, 429, 204, 200, 200, 200].into_iter().enumerate() {
@@ -490,7 +509,7 @@ async fn retries_replay_only_the_first_uncommitted_bucket() -> anyhow::Result<()
         Ok::<_, anyhow::Error>(())
     });
     let mut sched = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 1);
-    let path = root.path().join("cursor.json");
+    let path = spool.config().dir.join("cursor.json");
     for (i, expected) in [21600, 45, 120, 240].into_iter().enumerate() {
         if i == 3 {
             fs::create_dir(&path)?;
@@ -522,7 +541,7 @@ async fn retries_replay_only_the_first_uncommitted_bucket() -> anyhow::Result<()
         }
     ));
     assert_eq!(sched.shard_reads(), 1);
-    let mut resumed = CursorStore::open(root.path())?;
+    let mut resumed = CursorStore::open(&spool.config().dir)?;
     assert_eq!(resumed.current().last_history_bucket_ts, first);
     let mut fresh = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 1);
     assert!(matches!(
@@ -643,5 +662,397 @@ fn retry_failed_member_keeps_only_unwritten_dates() -> anyhow::Result<()> {
     for shard in shards {
         assert_eq!(store.read_shard_resilient(&shard)?.len(), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn billing_restart_across_time_zones() -> anyhow::Result<()> {
+    use chrono::FixedOffset;
+    let dir = tempdir()?;
+    let path = dir.path().join("traffic.json");
+    let mut ledger = TrafficLedger::open(&path)?;
+    let bytes = |rx| NetBytes {
+        rx,
+        tx: rx * 2,
+        fingerprint: "demo".into(),
+    };
+    let west = FixedOffset::west_opt(8 * 3600).unwrap();
+    let east = FixedOffset::east_opt(8 * 3600).unwrap();
+    ledger.update_at(&bytes(10), 1, "", &instant().with_timezone(&west));
+    ledger.update_at(
+        &bytes(110),
+        1,
+        "",
+        &(instant() + TimeDelta::minutes(1)).with_timezone(&west),
+    );
+    ledger.flush()?;
+    let mut restored = TrafficLedger::open(&path)?;
+    assert_eq!(
+        restored.update_at(
+            &bytes(130),
+            1,
+            "",
+            &(instant() + TimeDelta::minutes(2)).with_timezone(&east)
+        ),
+        (120, 240)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn destination_switch_same_bucket_restarts_progress() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let now = instant();
+    let (listener, mut cfg) = panel().await?;
+    let ts = now - TimeDelta::minutes(10);
+    let host = tokio::spawn(async move {
+        for (id, cpu, at) in [
+            ("demo-a", 10.0, ts),
+            ("demo-b", 20.0, ts),
+            ("demo-a", 30.0, now),
+        ] {
+            let (stream, request) = receive(&listener).await?;
+            check_point(&request, id, cpu, at)?;
+            reply(stream, 200, &ack(1, 0, at.timestamp_millis())).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    for (id, points) in [
+        ("demo-a", vec![marked(ts, 10.0), marked(now, 30.0)]),
+        ("demo-b", vec![marked(ts, 20.0)]),
+        ("demo-a", vec![]),
+    ] {
+        cfg.server_id = id.into();
+        let mut store = offline(root.path(), &cfg)?;
+        let mut cursor = CursorStore::open(&store.config().dir)?;
+        let later = now + TimeDelta::minutes(10);
+        if points.is_empty() {
+            assert_eq!(
+                cursor.current().last_history_bucket_ts,
+                ts.timestamp_millis()
+            );
+        } else {
+            store.write_batch_at(points, later)?;
+        }
+        let outcome = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 1)
+            .tick(&cfg, &store, &mut cursor, later)
+            .await;
+        assert!(
+            matches!(outcome, BackfillStepOutcome::Uploaded { .. }),
+            "{id} {outcome:?}"
+        );
+    }
+    host.await??;
+    Ok(())
+}
+
+fn offline(root: &std::path::Path, cfg: &AgentConfig) -> anyhow::Result<SpoolStore> {
+    Ok(Destination::from_config(cfg)
+        .ok_or_else(|| anyhow::anyhow!("missing owner"))?
+        .open_spool(SpoolConfig::with_defaults(root))?)
+}
+
+fn marked(ts: DateTime<Utc>, cpu: f64) -> MetricSample {
+    MetricSample { cpu, ..sample(ts) }
+}
+
+fn check_point(req: &BackfillRequest, id: &str, cpu: f64, ts: DateTime<Utc>) -> anyhow::Result<()> {
+    assert_eq!(req.server_id, id);
+    assert_eq!(req.points.len(), 1);
+    assert_eq!(req.points[0].bucket_ts(), ts.timestamp_millis());
+    assert_eq!(
+        serde_json::to_value(&req.points[0])?["cpu_avg"],
+        cpu,
+        "{id} 收到其他节点的数据"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_owner_restart_and_lost_ack() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let now = instant();
+    let (listener, mut cfg) = panel().await?;
+    let ts = now - TimeDelta::minutes(10);
+    // A 的样本已同步到磁盘，发出前掉电。B 也在同一桶落盘。
+    for (id, cpu) in [("demo-a", 10.0), ("demo-b", 20.0)] {
+        cfg.server_id = id.into();
+        offline(root.path(), &cfg)?.write_batch_at([marked(ts, cpu)], now)?;
+    }
+    let mut sender = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 1);
+    for (id, cpu, lost) in [
+        ("demo-b", 20.0, false),
+        ("demo-a", 10.0, true),
+        ("demo-a", 10.0, false),
+    ] {
+        cfg.server_id = id.into();
+        let store = offline(root.path(), &cfg)?;
+        let mut cursor = CursorStore::open(&store.config().dir)?;
+        assert_eq!(cursor.current().last_history_bucket_ts, 0);
+        let serve = async {
+            let (stream, req) = receive(&listener).await?;
+            check_point(&req, id, cpu, ts)?;
+            if !lost {
+                let duplicate = usize::from(id == "demo-a");
+                reply(
+                    stream,
+                    200,
+                    &ack(1 - duplicate, duplicate, ts.timestamp_millis()),
+                )
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (out, result) = tokio::join!(sender.tick(&cfg, &store, &mut cursor, now), serve);
+        result?;
+        if lost {
+            assert!(matches!(out, BackfillStepOutcome::Backoff { .. }));
+            assert_eq!(
+                CursorStore::open(&store.config().dir)?
+                    .current()
+                    .last_history_bucket_ts,
+                0
+            );
+            // 远端已处理，本地未收到回执。重启、轮换凭据后应按原归属幂等重放。
+            sender = BackfillScheduler::new();
+            cfg.secret.push_str("_rotated");
+            cfg.ua.push_str("-updated");
+        } else {
+            assert!(matches!(out, BackfillStepOutcome::Uploaded { .. }));
+            assert_eq!(
+                CursorStore::open(&store.config().dir)?
+                    .current()
+                    .last_history_bucket_ts,
+                ts.timestamp_millis()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_ack_is_confined_to_original_node_and_panel() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let now = instant();
+    let ts = now - TimeDelta::minutes(10);
+    let (first, a) = panel().await?;
+    let (second, b) = panel().await?;
+    // 不同面板可分配相同 ID。先挂起 A 的网络响应，再切 B。
+    assert_eq!(a.server_id, b.server_id);
+    let mut a_store = offline(root.path(), &a)?;
+    let mut b_store = offline(root.path(), &b)?;
+    a_store.write_batch_at([marked(ts, 31.0)], now)?;
+    b_store.write_batch_at([marked(ts, 73.0)], now)?;
+    let a_dir = a_store.config().dir.clone();
+    let b_dir = b_store.config().dir.clone();
+    assert_ne!(a_dir, b_dir);
+    let mut old_cursor = CursorStore::open(&a_dir)?;
+    let mut b_cursor = CursorStore::open(&b_dir)?;
+    let mut scheduler = BackfillScheduler::new();
+    for (store, cursor) in [(&a_store, &mut b_cursor), (&b_store, &mut old_cursor)] {
+        let out = BackfillScheduler::new().tick(&b, store, cursor, now).await;
+        assert!(matches!(out, BackfillStepOutcome::Backoff { .. }));
+    }
+    let exercise = async {
+        let (stream_a, req_a) = receive(&first).await?;
+        check_point(&req_a, &a.server_id, 31.0, ts)?;
+        let mut next = BackfillScheduler::new();
+        let serve_b = async {
+            let (stream_b, req_b) = receive(&second).await?;
+            check_point(&req_b, &b.server_id, 73.0, ts)?;
+            // B 尚未确认，A 的迟到成功不得推进 B。
+            reply(stream_a, 200, &ack(1, 0, ts.timestamp_millis())).await?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !a_dir.join("cursor.json").exists() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            assert_eq!(
+                CursorStore::open(&b_dir)?.current().last_history_bucket_ts,
+                0
+            );
+            reply(stream_b, 503, "").await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (out, done) = tokio::join!(next.tick(&b, &b_store, &mut b_cursor, now), serve_b);
+        done?;
+        assert!(matches!(out, BackfillStepOutcome::Backoff { .. }));
+        Ok::<_, anyhow::Error>(())
+    };
+    let (out, done) = tokio::join!(scheduler.tick(&a, &a_store, &mut old_cursor, now), exercise);
+    done?;
+    assert!(matches!(out, BackfillStepOutcome::Uploaded { .. }));
+    assert_eq!(
+        CursorStore::open(&a_dir)?.current().last_history_bucket_ts,
+        ts.timestamp_millis()
+    );
+    assert_eq!(
+        CursorStore::open(&b_dir)?.current().last_history_bucket_ts,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_legacy_owner_is_never_sent_or_adopted() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let now = instant();
+    let (listener, mut cfg) = panel().await?;
+    let ts = now - TimeDelta::minutes(10);
+    let mut old = SpoolStore::open(SpoolConfig::with_defaults(root.path()))?;
+    old.write_batch_at([marked(ts, 88.0)], now)?;
+    let saved = old.list_shards()?.remove(0);
+    let data = fs::read(&saved.path)?;
+    let mut cursor = CursorStore::open(root.path())?;
+    cursor.advance_daily_rollup(1)?;
+    let progress = fs::read(root.path().join("cursor.json"))?;
+    for id in ["demo-a", "demo-b", "demo-a"] {
+        cfg.server_id = id.into();
+        let outcome = BackfillScheduler::new()
+            .tick(&cfg, &old, &mut cursor, now)
+            .await;
+        assert!(matches!(outcome, BackfillStepOutcome::Backoff { .. }));
+        let fresh = offline(root.path(), &cfg)?;
+        let mut current = CursorStore::open(&fresh.config().dir)?;
+        assert_eq!(current.current().last_daily_rollup_ts, 0);
+        assert_eq!(
+            BackfillScheduler::new()
+                .tick(&cfg, &fresh, &mut current, now)
+                .await,
+            BackfillStepOutcome::Idle
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&saved.path)?, data);
+    assert_eq!(fs::read(root.path().join("cursor.json"))?, progress);
+    assert_eq!(old.read_shard_resilient(&saved)?, [marked(ts, 88.0)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ownership_conflict_keeps_the_whole_batch_for_recovery() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let (listener, mut cfg) = panel().await?;
+    let now = instant();
+    let high = (now - TimeDelta::minutes(10)).timestamp_millis();
+    let store = |cfg: &AgentConfig| offline(root.path(), cfg);
+    let points = [
+        marked(now - TimeDelta::minutes(20), 11.0),
+        marked(now - TimeDelta::minutes(10), 22.0),
+    ];
+    store(&cfg)?.write_batch_at(points.clone(), now)?;
+    let mut scheduler = BackfillScheduler::new();
+    for (code, body, delay) in [
+        (409, ack(2, 0, high), 21_600),
+        (401, ack(1, 1, high), 21_600),
+        (409, ack(1, 0, high), 21_600),
+        (200, ack(0, 1, high), 60),
+        (200, ack(1, 1, high), 0),
+    ] {
+        let reopened = store(&cfg)?;
+        let mut cursor = CursorStore::open(&reopened.config().dir)?;
+        assert_eq!(cursor.current().last_history_bucket_ts, 0);
+        assert_eq!(
+            reopened.read_shard_resilient(&reopened.list_shards()?[0])?,
+            points
+        );
+        let serve = async {
+            let (stream, req) = receive(&listener).await?;
+            assert_eq!(req.server_id, cfg.server_id);
+            assert_eq!(req.points.len(), points.len());
+            for (point, sent) in points.iter().zip(req.points) {
+                assert_eq!(sent.bucket_ts(), point.timestamp);
+                assert_eq!(serde_json::to_value(&sent)?["cpu_avg"], point.cpu);
+            }
+            reply(stream, code, &body).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (out, done) = tokio::join!(scheduler.tick(&cfg, &reopened, &mut cursor, now), serve);
+        done?;
+        if delay == 0 {
+            assert!(matches!(
+                out,
+                BackfillStepOutcome::Uploaded {
+                    accepted: 1,
+                    deduplicated: 1,
+                    ..
+                }
+            ));
+            assert_eq!(
+                CursorStore::open(&reopened.config().dir)?
+                    .current()
+                    .last_history_bucket_ts,
+                high
+            );
+            break;
+        }
+        assert_eq!(
+            out,
+            BackfillStepOutcome::Backoff {
+                retry_after_secs: delay
+            }
+        );
+        assert_eq!(
+            scheduler.tick(&cfg, &reopened, &mut cursor, now).await,
+            BackfillStepOutcome::Deferred
+        );
+        assert!(!reopened.config().dir.join("cursor.json").exists());
+        if code == 401 {
+            cfg.secret.push_str("_rotated");
+        } else {
+            scheduler = BackfillScheduler::new();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn quota_error_retains_at_most_600_samples_without_evicting_another_owner() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let now = instant();
+    let cfg = |id: &str| AgentConfig {
+        worker_url: "https://example.com/update".into(),
+        server_id: id.into(),
+        ..Default::default()
+    };
+    let mut old = SpoolStore::open(SpoolConfig::with_defaults(root.path()))?;
+    old.write_batch_at(
+        (0..1500).map(|i| marked(now - TimeDelta::seconds(i), 1.0)),
+        now,
+    )?;
+    let mut a = offline(root.path(), &cfg("demo-a"))?;
+    a.write_batch_at([marked(now, 2.0)], now)?;
+    let total = old.total_bytes()? + a.total_bytes()?;
+    let mut cap = SpoolConfig::with_defaults(root.path());
+    cap.max_bytes = total + 1;
+    let mut b = Destination::from_config(&cfg("demo-b"))
+        .unwrap()
+        .open_spool(cap)?;
+    assert!(b
+        .write_batch_at((0..601).map(|_| marked(now, 3.0)), now)
+        .is_err());
+    assert_eq!(b.pending_len(), 600);
+    assert_eq!(b.total_bytes()?, 0);
+    assert_eq!(old.total_bytes()? + a.total_bytes()?, total);
+    assert!(b.flush_at(now).is_err());
+    assert_eq!(b.pending_len(), 600);
+    // 操作员移出已核对并备份的存量，模拟空间恢复。
+    let archive = tempdir()?;
+    for source in [old, a] {
+        let shard = source.list_shards()?.remove(0);
+        fs::rename(
+            &shard.path,
+            archive.path().join(source.partition().unwrap_or("legacy")),
+        )?;
+    }
+    b.flush_at(now)?;
+    assert_eq!(b.pending_len(), 0);
+    assert_eq!(b.read_shard_resilient(&b.list_shards()?[0])?.len(), 600);
+    assert!(b.total_bytes()? <= total + 1);
     Ok(())
 }

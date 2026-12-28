@@ -163,7 +163,7 @@ impl InstancePaths {
         }
     }
 
-    /// 诊断、导出和状态查询使用同一优先级。显式目录无需读取配置。
+    /// 诊断、导出和状态查询使用同一优先级。单独指定目录可直接查看未绑定的旧文件。
     pub fn for_command(
         instance: &str,
         config: Option<&Path>,
@@ -175,9 +175,15 @@ impl InstancePaths {
         }
         if let Some(dir) = spool {
             paths.set_cli_spool_dir(dir)?;
-        } else if paths.config_file.try_exists()? {
-            if let Some(dir) = crate::config_store::read_config(&paths.config_file)?.spool_dir {
-                paths.set_spool_dir(&dir)?;
+        }
+        if (config.is_some() || spool.is_none()) && paths.config_file.try_exists()? {
+            let cfg = crate::config_store::read_config(&paths.config_file)?;
+            if let (None, Some(dir)) = (spool, &cfg.spool_dir) {
+                paths.set_spool_dir(dir)?;
+            }
+            if let Some(dest) = crate::destination::Destination::from_config(&cfg) {
+                paths.spool_dir = dest.spool_dir(&paths.spool_dir);
+                paths.traffic_file = dest.traffic_file(&paths.traffic_file);
             }
         }
         Ok(paths)
@@ -221,9 +227,9 @@ fn select_existing_spool(default: PathBuf, config_dir: &Path) -> PathBuf {
         path.join("cursor.json").is_file()
             || std::fs::read_dir(path).is_ok_and(|entries| {
                 entries.flatten().any(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(cfsmx_spool::store::is_shard_name)
+                    e.file_name().to_str().is_some_and(|s| {
+                        cfsmx_spool::store::is_shard_name(s) || cfsmx_spool::store::is_partition(s)
+                    })
                 })
             })
     };

@@ -222,6 +222,7 @@ dependencies = [
  "cfsmx-storage",
  "chrono",
  "flate2",
+ "rustix",
  "serde",
  "serde_json",
  "sysinfo",

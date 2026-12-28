@@ -125,6 +125,8 @@ impl BackfillScheduler {
         if cfg.server_id.trim().is_empty() || cfg.secret.trim().is_empty() {
             return BackfillStepOutcome::Deferred;
         }
+        let bound = crate::destination::Destination::from_config(cfg)
+            .is_some_and(|owner| owner.matches(store, cursor));
         // 退避只属于当前实例的目的地与鉴权配置，修复配置后可以立即探测。
         let mut key = DefaultHasher::new();
         (
@@ -134,6 +136,7 @@ impl BackfillScheduler {
             &cfg.secret,
             &cfg.ua,
             &store.config().dir,
+            bound,
         )
             .hash(&mut key);
         let destination = key.finish();
@@ -144,6 +147,10 @@ impl BackfillScheduler {
         }
         if self.next_allowed_at.is_some_and(|at| Instant::now() < at) {
             return BackfillStepOutcome::Deferred;
+        }
+        if !bound {
+            warn!("分片、游标与当前节点归属不一致，暂停补传并保留原文件");
+            return self.pause_permanent();
         }
         let mut index = std::mem::take(&mut self.index);
         let reader = store.reader();

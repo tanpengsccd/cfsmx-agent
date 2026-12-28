@@ -162,10 +162,53 @@ pub fn is_shard_name(name: &str) -> bool {
         .is_some_and(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
 }
 
+/// 只识别本程序定义的节点和未绑定目录。
+#[must_use]
+pub fn is_partition(name: &str) -> bool {
+    name.strip_prefix("node-")
+        .or_else(|| name.strip_prefix("pending-"))
+        .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn shard_bytes(dir: &Path) -> Result<u64, SpoolError> {
+    let mut bytes = 0_u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_shard_name) && entry.file_type()?.is_file() {
+            bytes = bytes.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(bytes)
+}
+
+// 多实例共用根目录。锁竞争时保留重试批次，不阻塞实时链路。
+#[cfg(unix)]
+fn lock_root(root: &Path) -> std::io::Result<fs::File> {
+    let dir = fs::File::open(root)?;
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn lock_root(root: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = root.join(".cfsmx-quota.lock");
+    if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+}
+
 /// Offline spool store managing buffered writes, FIFO eviction, corruption quarantine, and reads.
 #[derive(Debug)]
 pub struct SpoolStore<P: DiskSpaceProvider = SysinfoDiskSpaceProvider> {
     config: SpoolConfig,
+    quota_root: Option<PathBuf>,
     disk_provider: P,
     pending: Vec<MetricSample>,
     // 只保护追加、快照和隔离，不在解压或网络请求期间持锁。
@@ -176,6 +219,22 @@ impl SpoolStore<SysinfoDiskSpaceProvider> {
     /// Opens a spool store using the real system disk-space provider.
     pub fn open(config: SpoolConfig) -> Result<Self, SpoolError> {
         Self::with_disk_provider(config, SysinfoDiskSpaceProvider)
+    }
+
+    /// 分区共享根目录的容量保护。禁止链接、路径穿越和跨分区淘汰。
+    pub fn open_partition(mut config: SpoolConfig, name: &str) -> Result<Self, SpoolError> {
+        if !is_partition(name) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        let root = config.dir.clone();
+        cfsmx_storage::create_dir(&root)?;
+        if !fs::symlink_metadata(&root)?.is_dir() {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        config.dir.push(name);
+        let mut store = Self::open(config)?;
+        store.quota_root = Some(root);
+        Ok(store)
     }
 }
 
@@ -192,6 +251,7 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
         }
         Ok(Self {
             config,
+            quota_root: None,
             disk_provider,
             pending: Vec::new(),
             writes: Arc::default(),
@@ -203,6 +263,7 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
     pub fn reader(&self) -> SpoolStore {
         SpoolStore {
             config: self.config.clone(),
+            quota_root: self.quota_root.clone(),
             disk_provider: SysinfoDiskSpaceProvider,
             pending: Vec::new(),
             writes: Arc::clone(&self.writes),
@@ -247,6 +308,13 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
             .unwrap_or_else(|_| panic!("spool writer poisoned"))
     }
 
+    /// 只读导出或旧目录未经绑定，不得作为节点分片发送。
+    #[must_use]
+    pub fn partition(&self) -> Option<&str> {
+        self.quota_root.as_ref()?;
+        self.config.dir.file_name()?.to_str()
+    }
+
     /// Returns the spool configuration.
     #[must_use]
     pub const fn config(&self) -> &SpoolConfig {
@@ -281,7 +349,7 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
     pub fn flush_at(&mut self, now: DateTime<Utc>) -> Result<WriteOutcome, SpoolError> {
         let result = self.flush_pending(now);
         // 文件系统长时间不可写时最多留两个实时上报批次，防止重试使内存无界增长。
-        let max_pending = self.config.flush_batch_size.max(600);
+        let max_pending = 600;
         if result.is_err() && self.pending.len() > max_pending {
             warn!(
                 dropped = self.pending.len() - max_pending,
@@ -303,7 +371,9 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
     }
 
     fn flush_pending(&mut self, now: DateTime<Utc>) -> Result<WriteOutcome, SpoolError> {
-        let report = self.enforce_limits(now)?;
+        let _root_lock = self.quota_root.as_deref().map(lock_root).transpose()?;
+        let quota = self.available_quota()?;
+        let report = self.patrol(now, quota)?;
         if report.low_disk_paused {
             warn!(
                 min_free_percent = self.config.min_free_disk_percent,
@@ -318,6 +388,9 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
             return Ok(WriteOutcome::Flushed(0));
         }
 
+        if quota == 0 {
+            return Err(std::io::Error::other("共享离线目录已满，请核对其他节点及旧分片").into());
+        }
         let batch = std::mem::take(&mut self.pending);
         let written = batch.len();
         let mut by_date: BTreeMap<NaiveDate, Vec<MetricSample>> = BTreeMap::new();
@@ -330,10 +403,22 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
         }
 
         while let Some((date, samples)) = by_date.pop_first() {
-            let result = {
+            let result = (|| {
+                let member = gzip_member(&samples)?;
+                if self.quota_root.is_some() {
+                    // 在追加前为整个 member 预留空间，避免追加后立即淘汰且误报成功。
+                    let remaining = quota.checked_sub(member.len() as u64).ok_or_else(|| {
+                        std::io::Error::other("共享离线目录剩余容量不足，请核对其他节点及旧分片")
+                    })?;
+                    if self.total_bytes()? > remaining
+                        && self.patrol(now, remaining)?.low_disk_paused
+                    {
+                        return Err(std::io::Error::other("磁盘剩余空间不足").into());
+                    }
+                }
                 let _guard = self.lock_writes();
-                append_gzip_lines(&self.shard_path(date), &samples)
-            };
+                append_member(&self.shard_path(date), &member)
+            })();
             if let Err(err) = result {
                 self.pending = samples;
                 self.pending.extend(by_date.into_values().flatten());
@@ -342,12 +427,35 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
         }
 
         // Re-check byte cap immediately after writing in case this write crossed max_bytes.
-        let _ = self.enforce_limits(now)?;
+        let _ = self.patrol(now, quota)?;
         Ok(WriteOutcome::Flushed(written))
+    }
+
+    // 其他节点及未认领的旧分片只计入容量，绝不由当前节点清理。
+    fn available_quota(&self) -> Result<u64, SpoolError> {
+        let Some(root) = &self.quota_root else {
+            return Ok(self.config.max_bytes);
+        };
+        let mut occupied = shard_bytes(root)?;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(is_partition)
+                && entry.path() != self.config.dir
+                && entry.file_type()?.is_dir()
+            {
+                occupied = occupied.saturating_add(shard_bytes(&entry.path())?);
+            }
+        }
+        Ok(self.config.max_bytes.saturating_sub(occupied))
     }
 
     /// Enforces all three hard guardrails in order: age -> max bytes -> minimum free disk %.
     pub fn enforce_limits(&self, now: DateTime<Utc>) -> Result<PatrolReport, SpoolError> {
+        let _root_lock = self.quota_root.as_deref().map(lock_root).transpose()?;
+        self.patrol(now, self.available_quota()?)
+    }
+
+    fn patrol(&self, now: DateTime<Utc>, quota: u64) -> Result<PatrolReport, SpoolError> {
         let mut shards = self.list_shards()?;
         let mut report = PatrolReport::default();
 
@@ -356,11 +464,9 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
         let mut kept = Vec::with_capacity(shards.len());
         for shard in shards {
             if shard.date < cutoff_date {
-                if fs::remove_file(&shard.path).is_ok() {
-                    report.evicted_age += 1;
-                    report.reclaimed_bytes =
-                        report.reclaimed_bytes.saturating_add(shard.size_bytes);
-                }
+                fs::remove_file(&shard.path)?;
+                report.evicted_age += 1;
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(shard.size_bytes);
             } else {
                 kept.push(shard);
             }
@@ -370,7 +476,7 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
         // 2. Total byte cap (FIFO oldest first)
         let mut total_bytes: u64 = shards.iter().map(|s| s.size_bytes).sum();
         let mut idx = 0usize;
-        while total_bytes > self.config.max_bytes && idx < shards.len() {
+        while total_bytes > quota && idx < shards.len() {
             let victim = &shards[idx];
             if fs::remove_file(&victim.path).is_ok() {
                 total_bytes = total_bytes.saturating_sub(victim.size_bytes);
@@ -378,6 +484,15 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
                 report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(victim.size_bytes);
             }
             idx += 1;
+        }
+        if total_bytes > quota {
+            return Err(std::io::Error::other("离线分片超限且无法淘汰").into());
+        }
+        if report.evicted_bytes > 0 {
+            warn!(
+                count = report.evicted_bytes,
+                "达到共享容量上限，已淘汰本节点最旧分片"
+            );
         }
         shards.drain(0..idx);
 
@@ -529,17 +644,32 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
     }
 }
 
+fn gzip_member(samples: &[MetricSample]) -> Result<Vec<u8>, SpoolError> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    for sample in samples {
+        serde_json::to_writer(&mut encoder, sample)?;
+        encoder.write_all(b"\n")?;
+    }
+    Ok(encoder.finish()?)
+}
+
+#[cfg(test)]
 fn append_gzip_lines(path: &Path, samples: &[MetricSample]) -> Result<(), SpoolError> {
+    append_member(path, &gzip_member(samples)?)
+}
+
+fn append_member(path: &Path, member: &[u8]) -> Result<(), SpoolError> {
     let file = cfsmx_storage::append(path)?;
     let original_size = file.metadata()?.len();
     let write_member = || -> Result<(), SpoolError> {
-        let mut encoder = GzEncoder::new(&file, Compression::fast());
-        for sample in samples {
-            serde_json::to_writer(&mut encoder, sample)?;
-            encoder.write_all(b"\n")?;
-        }
-        encoder.finish()?;
+        (&file).write_all(member)?;
         file.sync_all()?;
+        #[cfg(unix)]
+        if original_size == 0 {
+            if let Some(dir) = path.parent() {
+                fs::File::open(dir)?.sync_all()?;
+            }
+        }
         Ok(())
     };
     if let Err(err) = write_member() {

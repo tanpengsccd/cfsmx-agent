@@ -4,6 +4,7 @@ pub mod backfill;
 pub mod cli;
 pub mod config_store;
 pub mod daemon;
+pub mod destination;
 pub mod doctor;
 pub mod migrate;
 pub mod paths;

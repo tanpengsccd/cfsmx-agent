@@ -44,6 +44,12 @@ impl CursorStore {
         Ok(Self { path, cursor })
     }
 
+    /// 只接受同一个物理命名空间下的分片与游标。
+    #[must_use]
+    pub fn belongs_to(&self, dir: &Path) -> bool {
+        self.path.parent() == Some(dir)
+    }
+
     /// Returns the current cursor snapshot.
     #[must_use]
     pub const fn current(&self) -> &BackfillCursor {

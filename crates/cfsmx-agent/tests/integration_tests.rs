@@ -292,8 +292,20 @@ async fn backfill_scheduler_uploads_history_daily_and_handles_404_and_429() {
     let dir = tempdir().expect("tempdir");
     let mut scfg = SpoolConfig::with_defaults(dir.path());
     scfg.flush_batch_size = 10;
-    let mut store = SpoolStore::open(scfg).expect("open spool");
-    let mut cursor = CursorStore::open(dir.path()).expect("open cursor");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let cfg = AgentConfig {
+        server_id: "demo-a".to_owned(),
+        secret: "demo_token_placeholder".to_owned(),
+        worker_url: format!("http://{addr}/update"),
+        ..AgentConfig::default()
+    };
+
+    let owner = cfsmx_agent::destination::Destination::from_config(&cfg).unwrap();
+    let mut store = owner.open_spool(scfg).expect("open spool");
+    let mut cursor = CursorStore::open(&store.config().dir).expect("open cursor");
 
     let now = Utc.with_ymd_and_hms(2026, 6, 20, 12, 30, 0).unwrap();
     // Seed 1 recent sample (history tier) + 1 old sample (daily_rollup tier)
@@ -323,8 +335,6 @@ async fn backfill_scheduler_uploads_history_daily_and_handles_404_and_429() {
     );
     store.flush_at(now).expect("flush");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
         // 1st request: history tier -> 200 OK
         // 2nd request: daily_rollup tier -> 200 OK
@@ -365,13 +375,6 @@ async fn backfill_scheduler_uploads_history_daily_and_handles_404_and_429() {
         }
     });
 
-    let cfg = AgentConfig {
-        server_id: "srv-bf-1".to_owned(),
-        secret: "demo_secret_placeholder".to_owned(),
-        worker_url: format!("http://{addr}/update"),
-        ..AgentConfig::default()
-    };
-
     let mut sched = BackfillScheduler::with_cadence(Duration::from_millis(1), 0, 600, 10);
     let step1 = sched.tick(&cfg, &store, &mut cursor, now).await;
     assert!(matches!(
@@ -398,13 +401,25 @@ async fn backfill_scheduler_uploads_history_daily_and_handles_404_and_429() {
 
     // Fresh cursor against 404 old panel -> UnsupportedPanel without error
     let dir2 = tempdir().expect("tempdir2");
-    let mut cursor2 = CursorStore::open(dir2.path()).expect("cursor2");
+    let mut second = owner
+        .open_spool(SpoolConfig::with_defaults(dir2.path()))
+        .expect("second");
+    second
+        .write_batch_at(
+            [MetricSample {
+                timestamp: recent_ts,
+                ..MetricSample::default()
+            }],
+            now,
+        )
+        .expect("write");
+    let mut cursor2 = CursorStore::open(&second.config().dir).expect("cursor2");
     let mut sched2 = BackfillScheduler::with_cadence(Duration::from_millis(1), 0, 600, 10);
-    let step404 = sched2.tick(&cfg, &store, &mut cursor2, now).await;
+    let step404 = sched2.tick(&cfg, &second, &mut cursor2, now).await;
     assert_eq!(step404, BackfillStepOutcome::UnsupportedPanel);
     // Subsequent tick is silently deferred
     assert_eq!(
-        sched2.tick(&cfg, &store, &mut cursor2, now).await,
+        sched2.tick(&cfg, &second, &mut cursor2, now).await,
         BackfillStepOutcome::Deferred
     );
 
@@ -493,7 +508,7 @@ fn migrates_only_matching_legacy_cf_probe_and_leaves_other_panel_untouched() {
     assert_eq!(migrated_cfg.reset_day, 12);
     assert_eq!(migrated_cfg.interface, "eth0");
 
-    let migrated_ledger = TrafficLedger::open(&target_paths.traffic_file).expect("open ledger");
+    let migrated_ledger = TrafficLedger::open(&report.target_traffic_file).expect("open ledger");
     assert_eq!(migrated_ledger.state().rx_period, 987_654_321);
     assert_eq!(migrated_ledger.state().tx_period, 123_456_789);
 
@@ -638,9 +653,6 @@ async fn single_failed_report_flushes_immediately_exports_and_backfills_without_
     // Use production defaults (flush_batch_size = 16) to prove 1 sample (< 16) is flushed immediately
     let scfg = SpoolConfig::with_defaults(dir.path());
     assert_eq!(scfg.flush_batch_size, 16);
-    let mut store = SpoolStore::open(scfg).expect("open spool");
-    let mut cursor = CursorStore::open(dir.path()).expect("open cursor");
-
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
@@ -704,6 +716,12 @@ async fn single_failed_report_flushes_immediately_exports_and_backfills_without_
         ..AgentConfig::default()
     };
 
+    let mut store = cfsmx_agent::destination::Destination::from_config(&cfg)
+        .unwrap()
+        .open_spool(scfg)
+        .expect("open spool");
+    let mut cursor = CursorStore::open(&store.config().dir).expect("open cursor");
+
     // 1. Outage at 12:19:30 UTC: single failed report must flush immediately to disk
     let outage_time = Utc.with_ymd_and_hms(2026, 6, 20, 12, 19, 30).unwrap();
     let mut payload = dummy_payload(&cfg);
@@ -726,7 +744,8 @@ async fn single_failed_report_flushes_immediately_exports_and_backfills_without_
     assert_eq!(store.list_shards().expect("shards").len(), 1);
 
     // 2. Without restarting daemon, a fresh reader (`cfsmx-agent export`) sees the 1 sample on disk
-    let reader_store = SpoolStore::open(SpoolConfig::with_defaults(dir.path())).expect("reopen");
+    let reader_store =
+        SpoolStore::open(SpoolConfig::with_defaults(&store.config().dir)).expect("reopen");
     let mut exported = Vec::new();
     let summary = export_samples(
         &reader_store,
@@ -765,7 +784,7 @@ async fn single_failed_report_flushes_immediately_exports_and_backfills_without_
             highest_ts: expected_bucket,
         }
     );
-    let reloaded_cursor = CursorStore::open(dir.path()).expect("reload cursor");
+    let reloaded_cursor = CursorStore::open(&store.config().dir).expect("reload cursor");
     assert_eq!(
         reloaded_cursor.current().last_history_bucket_ts,
         expected_bucket
@@ -811,7 +830,7 @@ fn migrated_non_utc_legacy_traffic_dat_retains_monthly_totals_across_first_tick(
     assert_eq!(report.inherited_monthly_tx, 50_449_931_788);
 
     // First daemon tick in UTC+8 preserves all 50.67 GB / 50.45 GB + new delta
-    let mut ledger = TrafficLedger::open(&target_paths.traffic_file).expect("open ledger");
+    let mut ledger = TrafficLedger::open(&report.target_traffic_file).expect("open ledger");
     let hkt = FixedOffset::east_opt(8 * 3600).expect("UTC+8");
     let now_hkt = hkt.with_ymd_and_hms(2026, 12, 27, 10, 30, 0).unwrap();
     let fresh = NetBytes {

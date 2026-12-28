@@ -10,8 +10,7 @@ use thiserror::Error;
 use crate::system::NetBytes;
 
 const GIB_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
-/// Maximum timezone offset spread (`UTC-12` to `UTC+14`) tolerated when comparing a saved
-/// `period_start` against the current billing-cycle start so timezone shifts never wipe monthly totals.
+/// 仅为旧版调用方保留。账本滚转使用本地账期日期，不再使用秒差。
 pub const PERIOD_START_TZ_TOLERANCE_SECS: i64 = 14 * 3600;
 
 /// Errors raised while loading or persisting monthly traffic state.
@@ -49,6 +48,69 @@ pub struct TrafficState {
     pub source_fp: String,
 }
 
+// 日期表示当地实际计费日，不能用两次午夜的 UTC 秒差判定是否换月。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Cycle {
+    date: NaiveDate,
+    reset_day: u8,
+}
+
+impl Cycle {
+    fn at<Tz: TimeZone>(now: &DateTime<Tz>, reset_day: u8) -> (Option<Self>, i64) {
+        if reset_day == 0 {
+            return (None, 0);
+        }
+        let start = period_start(now, reset_day);
+        (
+            Some(Self {
+                date: start.date_naive(),
+                reset_day: reset_day.min(31),
+            }),
+            start.timestamp(),
+        )
+    }
+
+    // 旧格式没有时区。只接受能够唯一还原为该月计费日的本地午夜。
+    fn infer(state: &TrafficState, reset_day: u8) -> Option<Self> {
+        if state.period_start <= 0 || state.last_check < state.period_start {
+            return None;
+        }
+        let utc = DateTime::from_timestamp(state.period_start, 0)?.date_naive();
+        let mut dates = [utc, utc.succ_opt()?].into_iter().filter(|date| {
+            let day = u32::from(reset_day);
+            let matches = date.day() == day
+                || (date.day() == 1 && date.pred_opt().is_some_and(|prev| prev.day() < day));
+            // 还原 UTC−12 到 UTC+14 的午夜，兼容午夜夏令时缺口向后顺延。
+            matches
+                && date.and_hms_opt(0, 0, 0).is_some_and(|midnight| {
+                    (-14 * 3600..=15 * 3600)
+                        .contains(&(state.period_start - midnight.and_utc().timestamp()))
+                })
+        });
+        let date = dates.next()?;
+        dates.next().is_none().then_some(Self { date, reset_day })
+    }
+}
+
+// 旧程序仍可直接读取顶层 TrafficState 字段。
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Snapshot {
+    #[serde(flatten)]
+    state: TrafficState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cycle: Option<Cycle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unresolved: Option<Box<TrafficState>>,
+}
+
+// 暂不可读期间只保存首样本和因暂定月界而移出的增量，内存不随故障时长增长。
+#[derive(Debug, Default)]
+struct PendingRead {
+    first: TrafficState,
+    cycle: Option<Cycle>,
+    before_reset: (u64, u64),
+}
+
 /// Monthly traffic ledger with atomic durability (`.tmp` + `sync_all` + `rename`).
 #[derive(Debug)]
 pub struct TrafficLedger {
@@ -56,7 +118,9 @@ pub struct TrafficLedger {
     state: TrafficState,
     dirty: bool,
     // 启动时旧账暂不可读，保存首样本，恢复后只补算到首样本为止的差额。
-    pending_base: Option<Box<TrafficState>>,
+    pending_base: Option<Box<PendingRead>>,
+    cycle: Option<Cycle>,
+    unresolved: Option<Box<TrafficState>>,
 }
 
 impl TrafficLedger {
@@ -65,7 +129,7 @@ impl TrafficLedger {
         let path = path.into();
         let backup = backup_path(&path);
         let mut dirty = false;
-        let state = if let Some(primary) = load_snapshot(&path)? {
+        let snapshot = if let Some(primary) = load_snapshot(&path)? {
             if let Err(err) = cfsmx_storage::protect(&backup) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!(error = %err, "流量镜像权限检查失败，保留主账本");
@@ -77,11 +141,13 @@ impl TrafficLedger {
             dirty = true;
             saved
         } else {
-            TrafficState::default()
+            Snapshot::default()
         };
         Ok(Self {
             path,
-            state,
+            state: snapshot.state,
+            cycle: snapshot.cycle,
+            unresolved: snapshot.unresolved,
             dirty,
             pending_base: None,
         })
@@ -97,6 +163,8 @@ impl TrafficLedger {
                 state: TrafficState::default(),
                 dirty: false,
                 pending_base: Some(Box::default()),
+                cycle: None,
+                unresolved: None,
             }
         })
     }
@@ -109,6 +177,8 @@ impl TrafficLedger {
             state,
             dirty: true,
             pending_base: None,
+            cycle: None,
+            unresolved: None,
         }
     }
 
@@ -118,9 +188,31 @@ impl TrafficLedger {
         &self.state
     }
 
+    // 回拨时保留已进入的较新账期，避免本地时钟追上后重复清零。
+    fn reconcile(&mut self, previous: &TrafficState, cycle: Option<Cycle>) -> bool {
+        let Some(current) = self.cycle else {
+            return false;
+        };
+        let Some(old) = cycle.or_else(|| Cycle::infer(previous, current.reset_day)) else {
+            if previous.rx_period != 0 || previous.tx_period != 0 {
+                tracing::warn!("无法还原旧账期，保留累计值和 unresolved 快照，请核对后校正");
+                self.unresolved = Some(Box::new(previous.clone()));
+            }
+            return false;
+        };
+        if old.reset_day != current.reset_day {
+            return self.state.period_start > previous.last_check;
+        }
+        if old.date > current.date {
+            self.cycle = Some(old);
+            self.state.period_start = previous.period_start;
+        }
+        old.date < current.date
+    }
+
     /// Updates monthly counters from fresh interface counters at `now`, handling:
     /// - billing-cycle rollover based on `reset_day` (`0` = never reset, `1..=31`) in `now`'s timezone
-    /// - timezone-offset tolerance (`<= 14h`) when inheriting a `period_start` from another timezone
+    /// - civil billing dates across timezone changes and restarts
     /// - NIC reboot/counter wrap without decreasing period totals
     /// - NIC fingerprint change (re-bases raw counters while keeping period totals)
     pub fn update_at<Tz: TimeZone>(
@@ -133,37 +225,35 @@ impl TrafficLedger {
         let now_ts = now.timestamp();
         if self.state.interface != iface && !self.state.interface.is_empty() {
             self.state = TrafficState::default();
+            self.cycle = None;
         }
-        let period_start = period_start_ts(now, reset_day);
-
+        let previous_cycle = self.cycle;
+        let (cycle, start) = Cycle::at(now, reset_day);
+        let previous = (cycle != previous_cycle && cycle.is_some()).then(|| self.state.clone());
+        self.cycle = cycle;
+        self.state.period_start = start;
+        let rolled = previous.is_some_and(|state| self.reconcile(&state, previous_cycle));
+        if rolled {
+            if let Some(base) = self.pending_base.as_deref_mut() {
+                let (rx, tx) = &mut base.before_reset;
+                *rx = rx.saturating_add(self.state.rx_period);
+                *tx = tx.saturating_add(self.state.tx_period);
+            }
+        }
         if self.state.last_check == 0 {
             self.state.rx_prev = current.rx;
             self.state.tx_prev = current.tx;
             self.state.last_check = now_ts;
-            self.state.period_start = period_start;
             iface.clone_into(&mut self.state.interface);
             self.state.source_fp.clone_from(&current.fingerprint);
-            if let Some(first) = self.pending_base.as_deref_mut() {
-                first.clone_from(&self.state);
+            if let Some(base) = self.pending_base.as_deref_mut() {
+                base.first.clone_from(&self.state);
+                base.cycle = self.cycle;
+                base.before_reset = (0, 0);
             }
             self.dirty = true;
             return (self.state.rx_period, self.state.tx_period);
         }
-
-        let saved_period = if self.state.period_start != 0 {
-            self.state.period_start
-        } else {
-            now.timezone()
-                .timestamp_opt(self.state.last_check, 0)
-                .single()
-                .map_or(0, |dt| period_start_ts(&dt, reset_day))
-        };
-        let within_tz_tolerance =
-            is_within_period_tz_tolerance(saved_period, period_start, self.state.last_check);
-        let rolled = period_start != 0
-            && saved_period != 0
-            && period_start != saved_period
-            && !within_tz_tolerance;
 
         if !current.fingerprint.is_empty()
             && !self.state.source_fp.is_empty()
@@ -176,7 +266,6 @@ impl TrafficLedger {
             self.state.rx_prev = current.rx;
             self.state.tx_prev = current.tx;
             self.state.last_check = now_ts;
-            self.state.period_start = period_start;
             iface.clone_into(&mut self.state.interface);
             self.state.source_fp.clone_from(&current.fingerprint);
             self.dirty = true;
@@ -198,7 +287,6 @@ impl TrafficLedger {
         self.state.rx_prev = current.rx;
         self.state.tx_prev = current.tx;
         self.state.last_check = now_ts;
-        self.state.period_start = period_start;
         iface.clone_into(&mut self.state.interface);
         self.state.source_fp.clone_from(&current.fingerprint);
         self.dirty = true;
@@ -224,14 +312,52 @@ impl TrafficLedger {
         self.state.rx_prev = current.rx;
         self.state.tx_prev = current.tx;
         self.pending_base = None; // 显式校正替代历史基线
+        (self.cycle, self.state.period_start) = Cycle::at(now, reset_day);
         self.state.rx_period = (rx_gb * GIB_BYTES).round() as u64;
         self.state.tx_period = (tx_gb * GIB_BYTES).round() as u64;
         self.state.last_check = now.timestamp();
-        self.state.period_start = period_start_ts(now, reset_day);
         iface.clone_into(&mut self.state.interface);
         self.state.source_fp.clone_from(&current.fingerprint);
         self.dirty = true;
         self.flush()
+    }
+
+    fn merge_after_read(&mut self, loaded: Self, base: PendingRead) {
+        let saved = loaded.state;
+        self.unresolved = loaded.unresolved;
+        let first = base.first;
+        if (saved.last_check == 0 && saved.rx_period == 0 && saved.tx_period == 0)
+            || (!saved.interface.is_empty() && first.interface != saved.interface)
+        {
+            return;
+        }
+        let same_period = !self.reconcile(&saved, loaded.cycle);
+        if base.cycle != self.cycle {
+            // 首样本所在时区尚未到月界，但磁盘可能已经进入同一新账期。
+            // 只有这种回拨才恢复暂定月界前的增量。正常跨月只保留跨界后的增量。
+            if !same_period {
+                return;
+            }
+            self.state.rx_period = self.state.rx_period.saturating_add(base.before_reset.0);
+            self.state.tx_period = self.state.tx_period.saturating_add(base.before_reset.1);
+        }
+        if same_period {
+            self.state.rx_period = self.state.rx_period.saturating_add(saved.rx_period);
+            self.state.tx_period = self.state.tx_period.saturating_add(saved.tx_period);
+        }
+        let same_source = saved.source_fp.is_empty()
+            || first.source_fp.is_empty()
+            || first.source_fp == saved.source_fp;
+        if same_source && saved.last_check > 0 {
+            self.state.rx_period = self
+                .state
+                .rx_period
+                .saturating_add(first.rx_prev.saturating_sub(saved.rx_prev));
+            self.state.tx_period = self
+                .state
+                .tx_period
+                .saturating_add(first.tx_prev.saturating_sub(saved.tx_prev));
+        }
     }
 
     /// Atomically flushes state to disk (`.tmp` + `sync_all` + `rename`) if dirty.
@@ -239,42 +365,17 @@ impl TrafficLedger {
         if !self.dirty {
             return Ok(());
         }
-        if let Some(first) = &self.pending_base {
-            let saved = Self::open(&self.path)?.state;
-            if saved.last_check > 0
-                && (saved.interface.is_empty() || first.interface == saved.interface)
-                && first.period_start == self.state.period_start
-            {
-                // 与正常采样一致：跨月只清旧总额，仍计入同一网卡到首样本的差额。
-                let same_period = first.period_start == 0
-                    || saved.period_start == first.period_start
-                    || (saved.period_start == 0 && saved.last_check >= first.period_start)
-                    || is_within_period_tz_tolerance(
-                        saved.period_start,
-                        first.period_start,
-                        saved.last_check,
-                    );
-                if same_period {
-                    self.state.rx_period = self.state.rx_period.saturating_add(saved.rx_period);
-                    self.state.tx_period = self.state.tx_period.saturating_add(saved.tx_period);
-                }
-                let same_source = saved.source_fp.is_empty()
-                    || first.source_fp.is_empty()
-                    || first.source_fp == saved.source_fp;
-                if same_source {
-                    self.state.rx_period = self
-                        .state
-                        .rx_period
-                        .saturating_add(first.rx_prev.saturating_sub(saved.rx_prev));
-                    self.state.tx_period = self
-                        .state
-                        .tx_period
-                        .saturating_add(first.tx_prev.saturating_sub(saved.tx_prev));
-                }
+        if self.pending_base.is_some() {
+            let loaded = Self::open(&self.path)?;
+            if let Some(base) = self.pending_base.take() {
+                self.merge_after_read(loaded, *base);
             }
-            self.pending_base = None;
         }
-        let data = serde_json::to_vec_pretty(&self.state)?;
+        let data = serde_json::to_vec_pretty(&Snapshot {
+            state: self.state.clone(),
+            cycle: self.cycle,
+            unresolved: self.unresolved.clone(),
+        })?;
         cfsmx_storage::replace(&self.path, &data)?;
         cfsmx_storage::replace(&backup_path(&self.path), &data)?;
         self.dirty = false;
@@ -325,11 +426,11 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(file)
 }
 
-fn load_snapshot(path: &Path) -> Result<Option<TrafficState>, TrafficError> {
+fn load_snapshot(path: &Path) -> Result<Option<Snapshot>, TrafficError> {
     let Some(raw) = cfsmx_storage::read(path)? else {
         return Ok(None);
     };
-    if let Ok(state) = serde_json::from_slice::<TrafficState>(&raw) {
+    if let Ok(state) = serde_json::from_slice::<Snapshot>(&raw) {
         return Ok(Some(state));
     }
     if let Ok(text) = std::str::from_utf8(&raw) {
@@ -343,7 +444,10 @@ fn load_snapshot(path: &Path) -> Result<Option<TrafficState>, TrafficError> {
                 })
             })
         {
-            return Ok(Some(parse_legacy_traffic_dat(text)));
+            return Ok(Some(Snapshot {
+                state: parse_legacy_traffic_dat(text),
+                ..Snapshot::default()
+            }));
         }
     }
     cfsmx_storage::quarantine(path)?;
@@ -365,25 +469,16 @@ pub fn is_within_period_tz_tolerance(
         && last_check >= saved_period.min(current_period)
 }
 
-/// Normalizes a migrated legacy [`TrafficState`]'s `period_start` to `now`'s timezone when
-/// it only differs by a timezone offset (`<= 14h`), preserving all accumulated monthly totals.
+/// 只有能够确认属于当前账期时，才将旧账期起点转换为本地时间。
 pub fn normalize_migrated_period_start<Tz: TimeZone>(
     state: &mut TrafficState,
     reset_day: u8,
     now: &DateTime<Tz>,
 ) {
-    let current_period = period_start_ts(now, reset_day);
-    if current_period == 0 {
-        return;
-    }
-    if state.period_start == 0 {
-        if state.last_check >= current_period {
-            state.period_start = current_period;
+    if let (Some(cycle), start) = Cycle::at(now, reset_day) {
+        if start <= state.last_check && Cycle::infer(state, cycle.reset_day) == Some(cycle) {
+            state.period_start = start;
         }
-        return;
-    }
-    if is_within_period_tz_tolerance(state.period_start, current_period, state.last_check) {
-        state.period_start = current_period;
     }
 }
 
@@ -394,18 +489,22 @@ pub fn period_start_ts<Tz: TimeZone>(now: &DateTime<Tz>, reset_day: u8) -> i64 {
     if reset_day == 0 {
         return 0;
     }
+    period_start(now, reset_day).timestamp()
+}
+
+fn period_start<Tz: TimeZone>(now: &DateTime<Tz>, reset_day: u8) -> DateTime<Tz> {
     let reset_day = u32::from(reset_day.min(31));
     let tz = now.timezone();
     let this_month = actual_reset_date(&tz, now.year(), now.month(), reset_day, now);
     if now.timestamp() >= this_month.timestamp() {
-        return this_month.timestamp();
+        return this_month;
     }
     let (prev_year, prev_month) = if now.month() == 1 {
         (now.year() - 1, 12)
     } else {
         (now.year(), now.month() - 1)
     };
-    actual_reset_date(&tz, prev_year, prev_month, reset_day, now).timestamp()
+    actual_reset_date(&tz, prev_year, prev_month, reset_day, now)
 }
 
 fn actual_reset_date<Tz: TimeZone>(
@@ -443,7 +542,7 @@ fn resolve_local_midnight<Tz: TimeZone>(
         chrono::LocalResult::None => {}
     }
     // Spring-forward DST gap at 00:00: step forward until a valid local instant exists (never panic).
-    for mins in [60, 120, 180] {
+    for mins in 1..=180 {
         if let Some(shifted) = naive.checked_add_signed(Duration::minutes(mins)) {
             match tz.from_local_datetime(&shifted) {
                 chrono::LocalResult::Single(dt) | chrono::LocalResult::Ambiguous(dt, _) => {
@@ -472,6 +571,153 @@ mod tests {
     use super::*;
     use chrono::{FixedOffset, Utc};
     use tempfile::tempdir;
+
+    fn meter(rx: u64) -> NetBytes {
+        NetBytes {
+            rx,
+            tx: rx.saturating_mul(2),
+            fingerprint: "demo".into(),
+        }
+    }
+
+    #[test]
+    fn legacy_json_and_dat_cross_large_offsets_in_both_directions() -> Result<(), TrafficError> {
+        let at = Utc.with_ymd_and_hms(2028, 3, 8, 10, 0, 0).unwrap();
+        for (a, b) in [(-12, 14), (14, -12), (-8, 8), (8, -8)] {
+            let old = at.with_timezone(&FixedOffset::east_opt(a * 3600).unwrap());
+            let new = (at + Duration::minutes(1))
+                .with_timezone(&FixedOffset::east_opt(b * 3600).unwrap());
+            for day in [1, 7, 31] {
+                let dir = tempdir()?;
+                let path = dir.path().join("traffic.json");
+                let start = period_start_ts(&old, day);
+                let raw = format!("RX_PREV=110\nTX_PREV=220\nRX_PERIOD=100\nTX_PERIOD=200\nLAST_CHECK={}\nPERIOD_START={start}\n", old.timestamp());
+                let json = serde_json::to_vec(&parse_legacy_traffic_dat(&raw))?;
+                for snapshot in [json, raw.into_bytes()] {
+                    std::fs::write(&path, snapshot)?;
+                    let mut ledger = TrafficLedger::open(&path)?;
+                    assert_eq!(ledger.update_at(&meter(130), day, "", &new), (120, 240));
+                    ledger.flush()?;
+                    let saved = load_snapshot(&path)?.unwrap();
+                    assert!(saved.unresolved.is_none());
+                    assert_eq!(saved.cycle, Cycle::at(&new, day).0);
+                    assert_eq!(
+                        TrafficLedger::open(&path)?.update_at(&meter(131), day, "", &new),
+                        (121, 242)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn civil_midnight_rolls_once_even_after_clock_rollback_and_counter_reset(
+    ) -> Result<(), TrafficError> {
+        for (year, month, date, day) in [
+            (2028, 2, 29, 29),
+            (2027, 3, 1, 29),
+            (2028, 3, 1, 31),
+            (2027, 5, 1, 31),
+            (2028, 3, 31, 31),
+            (2027, 1, 15, 15),
+        ] {
+            let dir = tempdir()?;
+            let path = dir.path().join("traffic.json");
+            let east = FixedOffset::east_opt(14 * 3600).unwrap();
+            let west = FixedOffset::west_opt(12 * 3600).unwrap();
+            let boundary = east.with_ymd_and_hms(year, month, date, 0, 0, 0).unwrap();
+            let mut ledger = TrafficLedger::open(&path)?;
+            ledger.update_at(&meter(10), day, "", &(boundary - Duration::minutes(1)));
+            assert_eq!(
+                ledger.update_at(&meter(110), day, "", &(boundary - Duration::seconds(1))),
+                (100, 200)
+            );
+            ledger.flush()?;
+            let mut ledger = TrafficLedger::open(&path)?;
+            assert_eq!(ledger.update_at(&meter(130), day, "", &boundary), (20, 40));
+            let rollback = (boundary + Duration::minutes(1)).with_timezone(&west);
+            assert_eq!(ledger.update_at(&meter(140), day, "", &rollback), (30, 60));
+            ledger.flush()?;
+            let mut ledger = TrafficLedger::open(&path)?;
+            let catch_up = boundary.with_timezone(&west) + Duration::hours(26);
+            assert_eq!(ledger.update_at(&meter(150), day, "", &catch_up), (40, 80));
+            assert_eq!(ledger.update_at(&meter(2), day, "", &catch_up), (40, 80));
+            assert_eq!(ledger.update_at(&meter(7), day, "", &catch_up), (45, 90));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn temporarily_unreadable_during_a_timezone_rollback_keeps_the_saved_cycle(
+    ) -> Result<(), TrafficError> {
+        let dir = tempdir()?;
+        let path = dir.path().join("traffic.json");
+        let east = FixedOffset::east_opt(8 * 3600).unwrap();
+        let west = FixedOffset::west_opt(8 * 3600).unwrap();
+        let tick = east.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let mut normal = TrafficLedger::open(&path)?;
+        normal.update_at(&meter(10), 1, "", &tick);
+        normal.update_at(&meter(110), 1, "", &(tick + Duration::minutes(1)));
+        normal.flush()?;
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        let mut delayed = TrafficLedger::open_for_collection(&path);
+        for (count, hours) in [(120, 1), (130, 2), (140, 16)] {
+            let local = (tick + Duration::hours(hours)).with_timezone(&west);
+            normal.update_at(&meter(count), 1, "", &local);
+            delayed.update_at(&meter(count), 1, "", &local);
+            assert!(delayed.flush().is_err());
+        }
+        std::fs::remove_dir(&path)?;
+        delayed.flush()?;
+        assert_eq!(delayed.state(), normal.state());
+        assert_eq!(TrafficLedger::open(&path)?.state().rx_period, 130);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dst_changes_and_midnight_gaps_use_local_calendar_dates() -> Result<(), TrafficError> {
+        use chrono::Local;
+        if std::env::var_os("CFSMX_DST_CHILD").is_none() {
+            for zone in ["America/New_York", "America/Santiago"] {
+                let result = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "traffic::tests::dst_changes_and_midnight_gaps_use_local_calendar_dates",
+                    ])
+                    .env("CFSMX_DST_CHILD", zone)
+                    .env("TZ", zone)
+                    .status()?;
+                assert!(result.success());
+            }
+            return Ok(());
+        }
+        let dir = tempdir()?;
+        let mut ledger = TrafficLedger::open(dir.path().join("traffic.json"))?;
+        if std::env::var("CFSMX_DST_CHILD").unwrap() == "America/Santiago" {
+            let before = Local.with_ymd_and_hms(2024, 9, 7, 23, 59, 59).unwrap();
+            let next = before + Duration::seconds(1);
+            assert_eq!(period_start_ts(&next, 8), next.timestamp());
+            ledger.update_at(&meter(10), 8, "", &before);
+            ledger.update_at(&meter(110), 8, "", &before);
+            assert_eq!(ledger.update_at(&meter(130), 8, "", &next), (20, 40));
+        } else {
+            for (month, day, hour) in [(3, 10, 6), (11, 3, 5)] {
+                let before = Utc
+                    .with_ymd_and_hms(2024, month, day, hour, 59, 59)
+                    .unwrap()
+                    .with_timezone(&Local);
+                let next = before + Duration::seconds(1);
+                assert_ne!(before.offset(), next.offset());
+                ledger.update_at(&meter(10), 1, "", &before);
+                ledger.update_at(&meter(110), 1, "", &before);
+                assert_eq!(ledger.update_at(&meter(130), 1, "", &next), (120, 240));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn delayed_open_matches_normal_collection_across_billing_reset() -> Result<(), TrafficError> {

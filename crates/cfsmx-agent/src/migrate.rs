@@ -225,6 +225,11 @@ pub fn migrate_matching_legacy(
         .as_ref()
         .map_or((0, 0), |t| (t.rx_period, t.tx_period));
 
+    let target_traffic_file = crate::destination::Destination::from_config(&legacy.config)
+        .map_or_else(
+            || target_paths.traffic_file.clone(),
+            |owner| owner.traffic_file(&target_paths.traffic_file),
+        );
     let mut legacy_stopped = false;
     if !dry_run {
         anyhow::ensure!(
@@ -232,6 +237,15 @@ pub fn migrate_matching_legacy(
                 && fs::symlink_metadata(&legacy.config_dir)?.is_dir(),
             "迁移来源无效"
         );
+        if legacy.traffic.is_some() {
+            anyhow::ensure!(
+                !target_traffic_file.try_exists()?
+                    && !target_traffic_file
+                        .with_extension("json.bak")
+                        .try_exists()?,
+                "目标账本已存在，拒绝覆盖，请先核对月账"
+            );
+        }
         cfsmx_storage::protect(&legacy.config_file)?;
         if let Some(path) = &legacy.traffic_file {
             cfsmx_storage::protect(path)?;
@@ -251,11 +265,11 @@ pub fn migrate_matching_legacy(
                 legacy.config.reset_day,
                 &Local::now(),
             );
-            let mut ledger = TrafficLedger::from_state(&target_paths.traffic_file, traffic_state);
+            let mut ledger = TrafficLedger::from_state(&target_traffic_file, traffic_state);
             ledger.flush().with_context(|| {
                 format!(
                     "failed to write migrated traffic ledger to {}",
-                    target_paths.traffic_file.display()
+                    target_traffic_file.display()
                 )
             })?;
         }
@@ -278,7 +292,7 @@ pub fn migrate_matching_legacy(
         source_dir: legacy.config_dir,
         legacy_service_name: legacy.service_name,
         target_config_file: target_paths.config_file.clone(),
-        target_traffic_file: target_paths.traffic_file.clone(),
+        target_traffic_file,
         inherited_server_id: legacy.config.server_id,
         inherited_monthly_rx: rx_monthly,
         inherited_monthly_tx: tx_monthly,
