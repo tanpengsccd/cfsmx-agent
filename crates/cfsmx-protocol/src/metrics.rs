@@ -103,6 +103,7 @@ impl<'de> Deserialize<'de> for ProbeMetric {
 
 /// Complete host metrics snapshot matching CFSMX `metricsIngestion.js` and `historyFields.js`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct MetricSample {
     /// Sample timestamp in Unix milliseconds.
     #[serde(default)]
@@ -134,9 +135,14 @@ pub struct MetricSample {
     /// Cumulative network TX bytes.
     pub net_tx: u64,
     /// Current billing-period RX bytes.
+    #[serde(skip)]
     pub net_rx_monthly: u64,
     /// Current billing-period TX bytes.
+    #[serde(skip)]
     pub net_tx_monthly: u64,
+    /// 旧账尚未读回时，两项累计均不可用。
+    #[serde(skip)]
+    pub net_monthly_unavailable: bool,
     /// Instantaneous inbound speed in bytes/sec.
     pub net_in_speed: u64,
     /// Instantaneous outbound speed in bytes/sec.
@@ -183,6 +189,8 @@ pub struct MetricSample {
     pub loss_node_4: ProbeMetric,
 }
 
+crate::monthly::monthly_wire!(MetricSample, "MetricSample");
+
 impl Default for MetricSample {
     fn default() -> Self {
         Self {
@@ -202,6 +210,7 @@ impl Default for MetricSample {
             net_tx: 0,
             net_rx_monthly: 0,
             net_tx_monthly: 0,
+            net_monthly_unavailable: false,
             net_in_speed: 0,
             net_out_speed: 0,
             os: String::new(),

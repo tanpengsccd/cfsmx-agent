@@ -95,6 +95,7 @@ pub fn export_samples<P: DiskSpaceProvider, W: Write>(
 }
 
 fn write_csv_row<W: Write>(writer: &mut W, s: &MetricSample) -> Result<(), std::io::Error> {
+    let (rx, tx) = s.monthly_totals().unzip();
     writeln!(
         writer,
         "{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
@@ -109,8 +110,8 @@ fn write_csv_row<W: Write>(writer: &mut W, s: &MetricSample) -> Result<(), std::
         s.net_out_speed,
         s.net_rx,
         s.net_tx,
-        s.net_rx_monthly,
-        s.net_tx_monthly,
+        rx.map(|v| v.to_string()).unwrap_or_default(),
+        tx.map(|v| v.to_string()).unwrap_or_default(),
         s.tcp_conn,
         s.udp_conn,
         probe_csv(s.ping_ct),

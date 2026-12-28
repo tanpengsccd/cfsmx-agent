@@ -34,6 +34,7 @@ impl BackfillTier {
 /// - `avg` for CPU, RAM used, Swap used, latency & packet loss
 /// - `max` for network speeds, disk I/O, processes, TCP/UDP connections
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct BackfillHistoryBucket {
     /// Deterministic bucket start timestamp in Unix milliseconds (aligned to `bucket_seconds`).
     pub bucket_ts: i64,
@@ -66,9 +67,14 @@ pub struct BackfillHistoryBucket {
     /// Latest cumulative TX bytes in bucket.
     pub net_tx: u64,
     /// Latest monthly RX bytes in bucket.
+    #[serde(skip)]
     pub net_rx_monthly: u64,
     /// Latest monthly TX bytes in bucket.
+    #[serde(skip)]
     pub net_tx_monthly: u64,
+    /// 和累计一起取自桶内最新样本。
+    #[serde(skip)]
+    pub net_monthly_unavailable: bool,
     /// Peak process count.
     pub processes_max: u32,
     /// Peak TCP connections.
@@ -94,6 +100,8 @@ pub struct BackfillHistoryBucket {
     pub loss_node_3_avg: Option<i64>,
     pub loss_node_4_avg: Option<i64>,
 }
+
+crate::monthly::monthly_wire!(BackfillHistoryBucket, "BackfillHistoryBucket");
 
 /// Daily summary rollup for `tier = "daily_rollup"` (`7..=365 days`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

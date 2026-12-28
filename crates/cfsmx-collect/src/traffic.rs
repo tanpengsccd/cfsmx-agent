@@ -243,6 +243,15 @@ impl TrafficLedger {
         &self.state
     }
 
+    /// 可上报的累计值。尚未读回旧账时，内存增量只供合账使用。
+    /// 写盘失败不会使已知的内存累计失效。
+    #[must_use]
+    pub fn monthly_totals(&self) -> Option<(u64, u64)> {
+        self.pending_base
+            .is_none()
+            .then_some((self.state.rx_period, self.state.tx_period))
+    }
+
     // 回拨时保留已进入的较新账期，避免本地时钟追上后重复清零。
     fn reconcile(&mut self, previous: &TrafficState, cycle: Option<Cycle>) -> bool {
         let Some(current) = self.cycle else {
@@ -273,6 +282,8 @@ impl TrafficLedger {
         old.date < current.date
     }
 
+    /// 返回内部记账值，可能仅含暂计增量。对外上报请在重试后取 [`Self::monthly_totals`]。
+    ///
     /// Updates monthly counters from fresh interface counters at `now`, handling:
     /// - billing-cycle rollover based on `reset_day` (`0` = never reset, `1..=31`) in `now`'s timezone
     /// - civil billing dates across timezone changes and restarts

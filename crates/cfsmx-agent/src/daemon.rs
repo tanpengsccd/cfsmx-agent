@@ -166,45 +166,46 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                     && last_sample_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(u64::from(collect_sec)));
                 let report_due = last_report_at.is_none_or(|t| t.elapsed() >= report_interval);
 
-                if ledger_retry.is_some_and(|due| now_inst >= due) {
-                    flush_ledger(&mut ledger, &mut ledger_retry, &mut ledger_warn);
-                }
+                let retry_due = ledger_retry.is_some_and(|due| now_inst >= due);
                 if !sample_due && !report_due {
+                    if retry_due {
+                        flush_ledger(&mut ledger, &mut ledger_retry, &mut ledger_warn);
+                    }
                     continue;
                 }
 
                 // 4. Collect host metrics and update monthly traffic ledger (in local timezone to match cf-probe)
                 let host = collector.collect_host(&cfg.interface);
-                let (monthly_rx, monthly_tx) = ledger.update_at(
+                ledger.update_at(
                     &host.net_bytes,
                     cfg.reset_day,
                     &cfg.interface,
                     &Local::now(),
                 );
+                // 首次读失败或重试到期时，先把当前采样合入旧账，再冻结上报值。
+                if retry_due || (ledger_retry.is_none() && ledger.monthly_totals().is_none()) {
+                    flush_ledger(&mut ledger, &mut ledger_retry, &mut ledger_warn);
+                }
                 let pcfg = probe_config_from(&cfg);
-                let sample = host.into_metric_sample(
-                    monthly_rx,
-                    monthly_tx,
+                let sample = host.into_sample_with_monthly(
+                    ledger.monthly_totals(),
                     last_gpu_info.clone(),
                     &pcfg,
                     &last_probes,
                 );
 
                 if sample_due && !report_due {
-                    batch_samples.push(TimedMetricSample {
-                        ts: sample.timestamp,
-                        metrics: sample,
-                    });
-                    if batch_samples.len() > MAX_BATCH_SAMPLES {
-                        let excess = batch_samples.len() - MAX_BATCH_SAMPLES;
-                        batch_samples.drain(0..excess);
-                    }
+                    append_sample(&mut batch_samples, sample);
                     last_sample_at = Some(now_inst);
                     continue;
                 }
 
                 // 5. Build UpdatePayload and deliver (WSS primary -> HTTP fallback -> Spool on failure)
                 let local_ms = now_utc.timestamp_millis();
+                // 面板按批次末样本选取当前值。不能让恢复前的子样本覆盖本次月账。
+                if !batch_samples.is_empty() {
+                    append_sample(&mut batch_samples, sample.clone());
+                }
                 let payload = UpdatePayload {
                     id: cfg.server_id.clone(),
                     secret: cfg.secret.clone(),
@@ -218,7 +219,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                         corrected_ms: local_ms + clock_offset_ms.unwrap_or(0),
                         offset_ms: clock_offset_ms,
                     }),
-                    metrics: sample.clone(),
+                    metrics: sample,
                     collect_interval: cfg.collect_interval,
                     report_interval: cfg.report_interval,
                     config_schema: Some(AGENT_CONFIG_SCHEMA_VERSION.to_string()),
@@ -293,12 +294,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                         }
                         HttpReportOutcome::Retryable { status, .. } => {
                             warn!(status = ?status, "live report failed; persisting sample to offline spool");
-                            let mut offline_batch: Vec<MetricSample> = payload
-                                .samples
-                                .into_iter()
-                                .map(|s| s.metrics)
-                                .collect();
-                            offline_batch.push(sample);
+                            let offline_batch = offline_samples(payload);
                             match persist_offline_samples(&mut spool, offline_batch, now_utc) {
                                 Ok(WriteOutcome::Flushed(n)) if n > 0 => {
                                     info!(flushed = n, "persisted offline sample(s) to spool shard");
@@ -498,6 +494,24 @@ async fn backfill_worker(spool: SpoolStore, mut state: watch::Receiver<Option<Ag
         if let Some(current) = &mut cursor {
             scheduler.tick(&cfg, &spool, current, Utc::now()).await;
         }
+    }
+}
+
+fn append_sample(batch: &mut Vec<TimedMetricSample>, sample: MetricSample) {
+    batch.push(TimedMetricSample {
+        ts: sample.timestamp,
+        metrics: sample,
+    });
+    let excess = batch.len().saturating_sub(MAX_BATCH_SAMPLES);
+    batch.drain(..excess);
+}
+
+// 有批次时最后一项已含当前帧，回退到离线队列时只写一次。
+fn offline_samples(payload: UpdatePayload) -> Vec<MetricSample> {
+    if payload.samples.is_empty() {
+        vec![payload.metrics]
+    } else {
+        payload.samples.into_iter().map(|s| s.metrics).collect()
     }
 }
 
@@ -811,26 +825,61 @@ mod tests {
         };
         let now = Utc::now();
         let mut saved = TrafficLedger::open(&file)?;
+        assert_eq!(saved.monthly_totals(), Some((0, 0)));
         saved.update_at(&bytes(11), 1, "", &now);
         saved.update_at(&bytes(21), 1, "", &now);
         saved.flush()?;
-        std::fs::remove_file(&file)?;
+        // 镜像落后于主账，暂时不能读主账时不能提前采用它。
+        let primary = dir.path().join("saved");
+        std::fs::rename(&file, &primary)?;
+        let mirror = file.with_extension("json.bak");
+        let mut stale = saved.state().clone();
+        stale.rx_period = 1;
+        std::fs::write(&mirror, serde_json::to_vec(&stale)?)?;
         std::fs::create_dir(&file)?;
         let mut live = TrafficLedger::open_for_collection(&file);
         let (mut retry, mut warned) = (None, None);
         live.update_at(&bytes(25), 1, "", &now);
+        assert_eq!(live.monthly_totals(), None);
         flush_ledger(&mut live, &mut retry, &mut warned);
         assert!(retry.is_some() && warned.is_some());
         let first_warning = warned;
         live.update_at(&bytes(28), 1, "", &now);
         flush_ledger(&mut live, &mut retry, &mut warned);
+        assert_eq!(live.monthly_totals(), None);
+        assert_eq!(std::fs::read(&mirror)?, serde_json::to_vec(&stale)?);
         assert_eq!(warned, first_warning);
         std::fs::remove_dir(&file)?;
+        std::fs::rename(&primary, &file)?;
+        live.update_at(&bytes(29), 1, "", &now);
         flush_ledger(&mut live, &mut retry, &mut warned);
+        assert_eq!(live.monthly_totals(), Some((18, 36)));
+        assert_eq!(std::fs::read(&file)?, std::fs::read(&mirror)?);
         assert!(retry.is_none() && warned.is_none());
         assert_eq!(live.update_at(&bytes(31), 1, "", &now), (20, 40));
         live.flush()?;
         assert_eq!(TrafficLedger::open(&file)?.state(), live.state());
+        Ok(())
+    }
+
+    #[test]
+    fn known_month_survives_write_failure_and_explicit_zero() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("traffic.json");
+        let now = Utc::now();
+        let mut ledger = TrafficLedger::open_for_collection(&file);
+        ledger.update_at(&counters(100), 0, "", &now);
+        ledger.update_at(&counters(120), 0, "", &(now + chrono::Duration::days(40)));
+        std::fs::create_dir(&file)?;
+        assert!(ledger.flush().is_err());
+        assert_eq!(ledger.monthly_totals(), Some((20, 40)));
+        let mut delayed = TrafficLedger::open_for_collection(&file);
+        delayed.update_at(&counters(121), 0, "", &now);
+        assert_eq!(delayed.monthly_totals(), None);
+        std::fs::remove_dir(&file)?;
+        delayed.apply_correction_gb(&counters(122), 1, "", 0.0, 0.0, &now)?;
+        assert_eq!(delayed.monthly_totals(), Some((0, 0)));
+        assert_eq!(TrafficLedger::open(&file)?.monthly_totals(), Some((0, 0)));
         Ok(())
     }
 

@@ -350,6 +350,7 @@ fn aggregate_history_bucket(bucket_ts: i64, samples: &[MetricSample]) -> Backfil
         net_tx: latest.net_tx,
         net_rx_monthly: latest.net_rx_monthly,
         net_tx_monthly: latest.net_tx_monthly,
+        net_monthly_unavailable: latest.net_monthly_unavailable,
         processes_max: proc_max,
         tcp_conn_max: tcp_max,
         udp_conn_max: udp_max,

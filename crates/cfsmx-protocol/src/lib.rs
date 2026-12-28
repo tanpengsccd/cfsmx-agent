@@ -3,6 +3,7 @@
 pub mod backfill;
 pub mod config;
 pub mod metrics;
+mod monthly;
 pub mod wss;
 
 pub use backfill::{

@@ -222,6 +222,19 @@ impl HostSnapshot {
         probe_cfg: &ProbeConfig,
         probes: &ProbeSnapshot,
     ) -> MetricSample {
+        self.into_sample_with_monthly(Some((monthly_rx, monthly_tx)), gpu_info, probe_cfg, probes)
+    }
+
+    /// 将本次采样与已确认的月累计组合，旧账未读回时只标记月账未知。
+    #[must_use]
+    pub fn into_sample_with_monthly(
+        self,
+        monthly: Option<(u64, u64)>,
+        gpu_info: String,
+        probe_cfg: &ProbeConfig,
+        probes: &ProbeSnapshot,
+    ) -> MetricSample {
+        let (monthly_rx, monthly_tx) = monthly.unwrap_or_default();
         let ipv4 = if probes.ipv4.is_empty() {
             "0".to_owned()
         } else {
@@ -250,6 +263,7 @@ impl HostSnapshot {
             net_tx: self.net_bytes.tx,
             net_rx_monthly: monthly_rx,
             net_tx_monthly: monthly_tx,
+            net_monthly_unavailable: monthly.is_none(),
             net_in_speed: self.net_in_speed,
             net_out_speed: self.net_out_speed,
             os: self.os,
