@@ -1,15 +1,25 @@
 # cfsmx-agent Architecture
 
-`cfsmx-agent` is structured as a 4-crate pure-Rust Cargo workspace with zero OpenSSL or system C library dependencies, enabling reliable cross-compilation across 7 targets (`linux/amd64`, `linux/arm64`, `linux/armv7` via `musl`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`).
+`cfsmx-agent` 的 Cargo 工作区包含 5 个 crate，覆盖 Linux musl 的 amd64、arm64、armv7，以及 macOS 和 Windows 的 amd64、arm64。
 
 ## Workspace Layout
 
 | Crate | Responsibility |
 | :--- | :--- |
+| `crates/cfsmx-storage` | 私有文件权限、原子替换、损坏文件隔离。 |
 | `crates/cfsmx-protocol` | Schema v7 strongly typed models (`AgentConfig`, `MetricSample`, `UpdatePayload`, `WssServerFrame`), CFSMX-exact `compute_config_md5`, form-urlencoded dynamic config parser, and tiered `BackfillRequest`/`BackfillResponse` contracts. |
 | `crates/cfsmx-collect` | Cross-platform system metrics (`sysinfo`), Linux `/proc/diskstats` I/O delta tracker, `/proc/net/*` & `netstat` socket counters, atomic monthly `TrafficLedger` (compatible with legacy `traffic.dat`), 2s-timeout `nvidia-smi` GPU probe, TCP/ICMP rolling-median latency & packet-loss prober (with `-ping_source`), and cached public IPv4/IPv6 discovery. |
 | `crates/cfsmx-spool` | Crash-safe UTC daily-shard gzipped JSONL spool (`YYYY-MM-DD.jsonl.gz` via pure-Rust `flate2`/`miniz_oxide`), three hard disk guardrails, corruption quarantine (`corrupt/`), atomic `cursor.json`, tiered downsampling (`history` 5–15m & `daily_rollup` 1d), and streaming `jsonl`/`csv` export. |
 | `crates/cfsmx-agent` | CLI (supporting both `--flag` and legacy Go `-flag=value`), HTTP + WSS reporting daemon, low-priority backfill scheduler, safe legacy `cf-probe` migration, read-only `doctor`, 6-step atomic self-updater with mirror failover, and 3-OS service lifecycle (`systemd`, Alpine `OpenRC`, macOS `launchd`, Windows SCM). |
+
+## 实例数据与故障恢复
+
+- `--spool-dir` 优先于本地配置 `SPOOL_DIR`。命令行相对路径按当前目录解析，安装服务时保存绝对路径。配置中的相对路径按配置目录解析，不参与远程配置和 Schema v7 摘要。
+- 系统实例默认使用 Linux 的 `/var/lib/<service>/spool` 或 macOS 的 `/usr/local/var/lib/<service>/spool`。显式传入默认配置文件时路径不变。Windows、用户实例和自定义配置默认使用配置旁的 `spool`。
+- 旧服务在默认配置旁已有分片或游标时沿用旧目录。两处都有数据时记录告警，使用 `export --spool-dir` 分别核对。不会自动移动数据或合并游标。
+- `cfsmx-storage` 在 Unix 上以 0600 创建私有文件和临时文件，启动或正式迁移时只修复实例文件。使用同目录临时文件同步后原子替换，拒绝文件链接与 Unix 多硬链接。
+- 主账本和镜像分别原子保存。写入失败保留内存增量，每 10 秒重试，告警间隔至少一分钟。启动时旧账不可读则暂报本次运行增量，恢复读取后合并。损坏的主账本会隔离至 `corrupt` 并尝试恢复镜像，双份损坏时需人工核对并校正。
+- 分片写入失败只重试未落盘日期，默认最多保留 600 条待重试样本。持续故障超出缓冲的样本会被丢弃并告警。异常断电可能丢失尚未落盘的内存数据。
 
 ## Offline Spool Guardrails
 

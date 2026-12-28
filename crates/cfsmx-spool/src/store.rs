@@ -1,9 +1,10 @@
 //! Crash-safe UTC daily-shard gzipped JSONL spool with three hard disk guardrails.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use cfsmx_protocol::MetricSample;
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
@@ -150,6 +151,15 @@ pub struct ShardInfo {
     pub path: PathBuf,
     /// File size in bytes.
     pub size_bytes: u64,
+    /// 快照修改时间，识别同路径等长轮换。
+    pub modified: std::time::SystemTime,
+}
+
+/// 仅匹配探针生成的标准 UTC 分片，防止误操作同目录其他文件。
+#[must_use]
+pub fn is_shard_name(name: &str) -> bool {
+    name.strip_suffix(".jsonl.gz")
+        .is_some_and(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
 }
 
 /// Offline spool store managing buffered writes, FIFO eviction, corruption quarantine, and reads.
@@ -158,6 +168,8 @@ pub struct SpoolStore<P: DiskSpaceProvider = SysinfoDiskSpaceProvider> {
     config: SpoolConfig,
     disk_provider: P,
     pending: Vec<MetricSample>,
+    // 只保护追加、快照和隔离，不在解压或网络请求期间持锁。
+    writes: Arc<Mutex<()>>,
 }
 
 impl SpoolStore<SysinfoDiskSpaceProvider> {
@@ -170,12 +182,69 @@ impl SpoolStore<SysinfoDiskSpaceProvider> {
 impl<P: DiskSpaceProvider> SpoolStore<P> {
     /// Opens a spool store with a custom [`DiskSpaceProvider`] (for tests or custom environments).
     pub fn with_disk_provider(config: SpoolConfig, disk_provider: P) -> Result<Self, SpoolError> {
-        fs::create_dir_all(&config.dir)?;
+        cfsmx_storage::create_dir(&config.dir)?;
+        if !fs::symlink_metadata(&config.dir)?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid spool directory",
+            )
+            .into());
+        }
         Ok(Self {
             config,
             disk_provider,
             pending: Vec::new(),
+            writes: Arc::default(),
         })
+    }
+
+    /// 同一实例后台读取使用独立缓冲，快照与写入互斥。
+    #[must_use]
+    pub fn reader(&self) -> SpoolStore {
+        SpoolStore {
+            config: self.config.clone(),
+            disk_provider: SysinfoDiskSpaceProvider,
+            pending: Vec::new(),
+            writes: Arc::clone(&self.writes),
+        }
+    }
+
+    /// 仅守护进程启动时修复已有分片权限，避免只读诊断修改文件。
+    pub fn protect_shards(&self) -> Result<(), SpoolError> {
+        let mut failure = None;
+        let mut paths: Vec<_> = self.list_shards()?.into_iter().map(|s| s.path).collect();
+        paths.push(self.config.dir.join("cursor.json"));
+        // 旧版隔离目录只处理标准分片名加 Unix 秒时间戳，不递归，不跟随链接。
+        let corrupt = self.config.dir.join("corrupt");
+        if fs::symlink_metadata(&corrupt).is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(corrupt)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if let Some((shard, ts)) = name.to_str().and_then(|s| s.rsplit_once('.')) {
+                    if is_shard_name(shard)
+                        && ts.len() == 10
+                        && ts.bytes().all(|b| b.is_ascii_digit())
+                        && entry.file_type()?.is_file()
+                    {
+                        paths.push(entry.path());
+                    }
+                }
+            }
+        }
+        for path in paths {
+            if let Err(err) = cfsmx_storage::protect(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        failure.map_or(Ok(()), |err| Err(err.into()))
+    }
+
+    fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|_| panic!("spool writer poisoned"))
     }
 
     /// Returns the spool configuration.
@@ -210,6 +279,30 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
 
     /// Flushes pending samples at an explicit reference timestamp `now` (deterministic for tests).
     pub fn flush_at(&mut self, now: DateTime<Utc>) -> Result<WriteOutcome, SpoolError> {
+        let result = self.flush_pending(now);
+        // 文件系统长时间不可写时最多留两个实时上报批次，防止重试使内存无界增长。
+        let max_pending = self.config.flush_batch_size.max(600);
+        if result.is_err() && self.pending.len() > max_pending {
+            warn!(
+                dropped = self.pending.len() - max_pending,
+                "离线写入持续失败，重试缓冲已满"
+            );
+            self.pending.truncate(max_pending);
+        }
+        result
+    }
+
+    /// 保留整个实时上报批次，避免自动分批落盘中途失败丢弃剩余样本。
+    pub fn write_batch_at(
+        &mut self,
+        samples: impl IntoIterator<Item = MetricSample>,
+        now: DateTime<Utc>,
+    ) -> Result<WriteOutcome, SpoolError> {
+        self.pending.extend(samples);
+        self.flush_at(now)
+    }
+
+    fn flush_pending(&mut self, now: DateTime<Utc>) -> Result<WriteOutcome, SpoolError> {
         let report = self.enforce_limits(now)?;
         if report.low_disk_paused {
             warn!(
@@ -236,9 +329,16 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
             by_date.entry(date).or_default().push(sample);
         }
 
-        for (date, samples) in by_date {
-            let shard_path = self.shard_path(date);
-            append_gzip_lines(&shard_path, &samples)?;
+        while let Some((date, samples)) = by_date.pop_first() {
+            let result = {
+                let _guard = self.lock_writes();
+                append_gzip_lines(&self.shard_path(date), &samples)
+            };
+            if let Err(err) = result {
+                self.pending = samples;
+                self.pending.extend(by_date.into_values().flatten());
+                return Err(err);
+            }
         }
 
         // Re-check byte cap immediately after writing in case this write crossed max_bytes.
@@ -319,29 +419,27 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
     /// Lists all active `YYYY-MM-DD.jsonl.gz` shards sorted oldest-first.
     pub fn list_shards(&self) -> Result<Vec<ShardInfo>, SpoolError> {
         let mut shards = Vec::new();
-        if !self.config.dir.exists() {
-            return Ok(shards);
-        }
+        let _guard = self.lock_writes();
         for entry in fs::read_dir(&self.config.dir)? {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Some(date_str) = name.strip_suffix(".jsonl.gz") else {
+            if !is_shard_name(name) || !entry.file_type()?.is_file() {
                 continue;
-            };
+            }
+            let date_str = name.trim_end_matches(".jsonl.gz");
             let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
                 continue;
             };
-            let size_bytes = entry.metadata().map_or(0, |m| m.len());
+            let meta = entry.metadata()?;
+            let size_bytes = meta.len();
             shards.push(ShardInfo {
                 date,
                 path,
                 size_bytes,
+                modified: meta.modified()?,
             });
         }
         shards.sort_by_key(|s| s.date);
@@ -351,8 +449,8 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
     /// Reads all valid [`MetricSample`] lines from a shard, skipping corrupted JSON lines.
     /// If the gzip container itself is unreadable, quarantines the shard into `corrupt/` and returns empty.
     pub fn read_shard_resilient(&self, shard: &ShardInfo) -> Result<Vec<MetricSample>, SpoolError> {
-        let file = fs::File::open(&shard.path)?;
-        let decoder = MultiGzDecoder::new(file);
+        let file = cfsmx_storage::reader(&shard.path)?;
+        let decoder = MultiGzDecoder::new(file.take(shard.size_bytes));
         let mut reader = BufReader::new(decoder);
         let mut line = String::new();
         let mut samples = Vec::new();
@@ -376,13 +474,26 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
                     }
                 }
                 Err(err) => {
+                    if !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::InvalidData
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::InvalidInput
+                    ) {
+                        return Err(err.into());
+                    }
                     warn!(
                         path = %shard.path.display(),
                         error = %err,
                         recovered_samples = samples.len(),
                         "corrupt gzip shard detected; quarantining to corrupt/"
                     );
-                    let _ = self.quarantine_shard(&shard.path);
+                    let _guard = self.lock_writes();
+                    let meta = fs::metadata(&shard.path)?;
+                    if meta.len() != shard.size_bytes || meta.modified()? != shard.modified {
+                        return Err(err.into());
+                    }
+                    cfsmx_storage::quarantine(&shard.path)?;
                     break;
                 }
             }
@@ -416,32 +527,27 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
             .dir
             .join(format!("{}.jsonl.gz", date.format("%Y-%m-%d")))
     }
-
-    fn quarantine_shard(&self, path: &Path) -> Result<PathBuf, SpoolError> {
-        let corrupt_dir = self.config.dir.join("corrupt");
-        fs::create_dir_all(&corrupt_dir)?;
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown.jsonl.gz");
-        let dest = corrupt_dir.join(format!("{stem}.{}", Utc::now().timestamp()));
-        fs::rename(path, &dest)?;
-        Ok(dest)
-    }
 }
 
 fn append_gzip_lines(path: &Path, samples: &[MetricSample]) -> Result<(), SpoolError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let file = cfsmx_storage::append(path)?;
+    let original_size = file.metadata()?.len();
+    let write_member = || -> Result<(), SpoolError> {
+        let mut encoder = GzEncoder::new(&file, Compression::fast());
+        for sample in samples {
+            serde_json::to_writer(&mut encoder, sample)?;
+            encoder.write_all(b"\n")?;
+        }
+        encoder.finish()?;
+        file.sync_all()?;
+        Ok(())
+    };
+    if let Err(err) = write_member() {
+        // 不留半个 gzip member，后续追加才可由多成员解码器读取。
+        file.set_len(original_size)?;
+        file.sync_all()?;
+        return Err(err);
     }
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    let mut encoder = GzEncoder::new(file, Compression::fast());
-    for sample in samples {
-        serde_json::to_writer(&mut encoder, sample)?;
-        encoder.write_all(b"\n")?;
-    }
-    let file = encoder.finish()?;
-    file.sync_all()?;
     Ok(())
 }
 

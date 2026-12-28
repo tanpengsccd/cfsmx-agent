@@ -215,6 +215,9 @@ pub struct AgentConfig {
     pub release_channel: String,
     /// Optional explicit backfill endpoint URL (excluded from `ConfigMD5`).
     pub backfill_url: String,
+    /// 仅本地配置使用，不参与 Schema v7 或配置摘要。
+    #[serde(skip)]
+    pub spool_dir: Option<std::path::PathBuf>,
     /// Last applied server config MD5 (`"none"` before first sync).
     pub config_md5: String,
 }
@@ -249,6 +252,7 @@ impl Default for AgentConfig {
             update_proxy: String::new(),
             release_channel: "stable".to_owned(),
             backfill_url: String::new(),
+            spool_dir: None,
             config_md5: "none".to_owned(),
         }
     }
@@ -283,6 +287,7 @@ impl fmt::Debug for AgentConfig {
             .field("auto_update", &self.auto_update)
             .field("update_proxy", &self.update_proxy)
             .field("release_channel", &self.release_channel)
+            .field("spool_dir", &self.spool_dir.is_some())
             .field("backfill_url", &self.backfill_url)
             .field("config_md5", &self.config_md5)
             .finish()

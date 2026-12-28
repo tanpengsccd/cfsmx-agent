@@ -11,6 +11,7 @@ description = "Cross-platform host metrics, disk I/O, monthly traffic ledger, GP
 workspace = true
 
 [dependencies]
+cfsmx-storage.workspace = true
 cfsmx-protocol.workspace = true
 chrono.workspace = true
 reqwest.workspace = true

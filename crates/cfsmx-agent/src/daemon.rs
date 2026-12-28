@@ -44,7 +44,15 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
     } else {
         AgentConfig::default()
     };
+    if !cfg.secret.trim().is_empty() || !cfg.worker_url.trim().is_empty() {
+        cfsmx_storage::protect(&paths.config_file)?;
+    }
     apply_cli_overrides(&mut cfg, &args.common)?;
+    if let Some(dir) = &args.common.spool_dir {
+        paths.set_cli_spool_dir(dir)?;
+    } else if let Some(dir) = &cfg.spool_dir {
+        paths.set_spool_dir(dir)?;
+    }
 
     if cfg.secret.trim().is_empty() || cfg.worker_url.trim().is_empty() {
         bail!(
@@ -54,18 +62,22 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
     }
 
     let mut collector = SysinfoCollector::new();
-    let mut ledger = TrafficLedger::open(&paths.traffic_file)?;
+    let mut ledger = TrafficLedger::open_for_collection(&paths.traffic_file);
     let mut spool = SpoolStore::open(SpoolConfig::with_defaults(&paths.spool_dir))?;
-    let mut cursor = CursorStore::open(&paths.spool_dir)?;
+    if let Err(err) = spool.protect_shards() {
+        warn!(error = %err, "旧分片权限修复失败，请检查文件归属和链接");
+    }
     let mut prober = TargetProber::new();
     let mut ip_cache = PublicIpCache::new(&cfg.ua);
     let http_reporter = HttpReporter::new();
-    let mut backfill = BackfillScheduler::new();
+    let (backfill_tx, backfill_rx) = watch::channel(None);
+    let worker = tokio::spawn(backfill_worker(spool.reader(), backfill_rx));
+    let mut ledger_retry = None;
+    let mut ledger_warn = None;
 
     let mut wss_session: Option<WssSession> = None;
     let mut wss_retry_after: Option<Instant> = None;
     let mut wss_dynamic_interval: Option<Duration> = None;
-    let mut panel_healthy = false;
 
     let mut last_probe_at: Option<Instant> = None;
     let mut last_gpu_at: Option<Instant> = None;
@@ -129,7 +141,6 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                                 clock_offset_ms = Some(skew * 1000);
                             }
                             wss_session = Some(*stream);
-                            panel_healthy = true;
                             info!("WSS real-time reporting channel connected");
                         }
                         WssConnectOutcome::ScheduleInactive { reason, retry_after_secs } => {
@@ -161,12 +172,10 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                     && last_sample_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(u64::from(collect_sec)));
                 let report_due = last_report_at.is_none_or(|t| t.elapsed() >= report_interval);
 
+                if ledger_retry.is_some_and(|due| now_inst >= due) {
+                    flush_ledger(&mut ledger, &mut ledger_retry, &mut ledger_warn);
+                }
                 if !sample_due && !report_due {
-                    // Live heartbeat idle: flush any stranded pending samples, then run at most 1 low-priority backfill batch
-                    if panel_healthy {
-                        flush_pending_spool(&mut spool, now_utc);
-                        let _ = backfill.tick(&cfg, &spool, &mut cursor, now_utc).await;
-                    }
                     continue;
                 }
 
@@ -235,7 +244,6 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                         match ws.next_frame(Duration::from_secs(8)).await {
                             Ok(Some(WssServerFrame::Ack(ack))) => {
                                 delivered = true;
-                                panel_healthy = true;
                                 if let Some(next_ms) = ack.next_wss_report_after_ms {
                                     wss_dynamic_interval = Some(
                                         Duration::from_millis(next_ms.clamp(1_000, 300_000) as u64),
@@ -267,7 +275,6 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             }
                             Ok(Some(WssServerFrame::Config(cfg_frame))) => {
                                 delivered = true;
-                                panel_healthy = true;
                                 if let Some(body) = cfg_frame.effective_config_body() {
                                     if let Ok(patch) =
                                         parse_remote_config_form(body, cfg_frame.effective_md5())
@@ -286,7 +293,6 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             }
                             Ok(Some(WssServerFrame::Hello(_) | WssServerFrame::Unknown(_))) => {
                                 delivered = true;
-                                panel_healthy = true;
                             }
                             Ok(None) | Err(_) => {
                                 if let Some(dead) = wss_session.take() {
@@ -305,12 +311,7 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             clock_skew_secs,
                             ..
                         } => {
-                            let was_unhealthy = !panel_healthy;
                             delivered = true;
-                            panel_healthy = true;
-                            if was_unhealthy {
-                                flush_pending_spool(&mut spool, now_utc);
-                            }
                             if let Some(skew) = clock_skew_secs {
                                 clock_offset_ms = Some(skew * 1000);
                             }
@@ -325,7 +326,6 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             .await;
                         }
                         HttpReportOutcome::Retryable { status, reason, .. } => {
-                            panel_healthy = false;
                             warn!(status = ?status, reason = %reason, "live report failed; persisting sample to offline spool");
                             let mut offline_batch: Vec<MetricSample> = payload
                                 .samples
@@ -351,7 +351,6 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                             remote,
                             reason,
                         } => {
-                            panel_healthy = false;
                             if let Some(new_id) = remote.auto_discovery_server_id {
                                 if !new_id.is_empty() && cfg.server_id.is_empty() {
                                     cfg.server_id = new_id;
@@ -363,15 +362,29 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
                     }
                 }
 
-                if delivered {
-                    let _ = ledger.flush();
+                if ledger_retry.is_none() {
+                    flush_ledger(&mut ledger, &mut ledger_retry, &mut ledger_warn);
                 }
+                if delivered {
+                    flush_pending_spool(&mut spool, now_utc);
+                }
+                // 每秒上报也能触发补传。故障时暂停，恢复后即刻唤醒，最多一个在途批次。
+                backfill_tx.send_if_modified(|active| {
+                    let next = (delivered && spool.pending_len() == 0).then_some(&cfg);
+                    if active.as_ref() == next {
+                        return false;
+                    }
+                    *active = next.cloned();
+                    true
+                });
                 last_report_at = Some(now_inst);
                 last_sample_at = Some(now_inst);
             }
         }
     }
 
+    worker.abort();
+    let _ = worker.await;
     // Graceful shutdown: close WSS, flush traffic ledger and offline spool
     if let Some(ws) = wss_session {
         ws.close().await;
@@ -383,6 +396,62 @@ pub async fn run_daemon(args: &RunArgs, mut shutdown_rx: watch::Receiver<bool>) 
         warn!(error = %err, "failed to flush offline spool during shutdown");
     }
     Ok(())
+}
+
+// 网络响应不阻塞下一轮实时心跳，扫描由调度器交给阻塞线程池。
+async fn backfill_worker(spool: SpoolStore, mut state: watch::Receiver<Option<AgentConfig>>) {
+    let mut scheduler = BackfillScheduler::new();
+    let mut cursor = None;
+    let mut retry_open = None;
+    let mut timer = tokio::time::interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            res=state.changed()=> if res.is_err(){break;},
+            _=timer.tick()=>{}
+        }
+        let Some(cfg) = state.borrow_and_update().clone() else {
+            continue;
+        };
+        if cursor.is_none() {
+            if retry_open.is_some_and(|at| Instant::now() < at) {
+                continue;
+            }
+            match CursorStore::open(&spool.config().dir) {
+                Ok(value) => cursor = Some(value),
+                Err(err) => {
+                    warn!(error=%err,"游标暂不可读，暂停补传并在一分钟后重试");
+                    retry_open = Some(Instant::now() + Duration::from_secs(60));
+                    continue;
+                }
+            }
+        }
+        if let Some(current) = &mut cursor {
+            scheduler.tick(&cfg, &spool, current, Utc::now()).await;
+        }
+    }
+}
+
+fn flush_ledger(
+    ledger: &mut TrafficLedger,
+    retry: &mut Option<Instant>,
+    last_warn: &mut Option<Instant>,
+) {
+    match ledger.flush() {
+        Ok(()) => {
+            if last_warn.take().is_some() {
+                info!("月账本已恢复落盘");
+            }
+            *retry = None;
+        }
+        Err(err) => {
+            if last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                warn!(error=%err,"月账本落盘失败，保留内存增量并重试");
+                *last_warn = Some(Instant::now());
+            }
+            *retry = Some(Instant::now() + Duration::from_secs(10));
+        }
+    }
 }
 
 async fn handle_http_remote(
@@ -471,17 +540,7 @@ pub fn persist_offline_samples<P: DiskSpaceProvider>(
     samples: impl IntoIterator<Item = MetricSample>,
     now: DateTime<Utc>,
 ) -> Result<WriteOutcome, SpoolError> {
-    let mut last_outcome = WriteOutcome::Flushed(0);
-    for sample in samples {
-        last_outcome = spool.push(sample, now)?;
-        if last_outcome == WriteOutcome::PausedLowDisk {
-            return Ok(WriteOutcome::PausedLowDisk);
-        }
-    }
-    if spool.pending_len() > 0 {
-        return spool.flush_at(now);
-    }
-    Ok(last_outcome)
+    spool.write_batch_at(samples, now)
 }
 
 fn flush_pending_spool<P: DiskSpaceProvider>(spool: &mut SpoolStore<P>, now: DateTime<Utc>) {
@@ -533,4 +592,128 @@ pub fn spawn_signal_shutdown() -> (watch::Sender<bool>, watch::Receiver<bool>) {
         let _ = tx_clone.send(true);
     });
     (tx, rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cfsmx_collect::NetBytes;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[test]
+    fn ledger_unavailable_on_start_retries_without_reset_or_double_count() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("traffic.json");
+        let bytes = |rx| NetBytes {
+            rx,
+            tx: 2 * rx,
+            fingerprint: "demo".into(),
+        };
+        let now = Utc::now();
+        let mut saved = TrafficLedger::open(&file)?;
+        saved.update_at(&bytes(11), 1, "", &now);
+        saved.update_at(&bytes(21), 1, "", &now);
+        saved.flush()?;
+        std::fs::remove_file(&file)?;
+        std::fs::create_dir(&file)?;
+        let mut live = TrafficLedger::open_for_collection(&file);
+        let (mut retry, mut warned) = (None, None);
+        live.update_at(&bytes(25), 1, "", &now);
+        flush_ledger(&mut live, &mut retry, &mut warned);
+        assert!(retry.is_some() && warned.is_some());
+        let first_warning = warned;
+        live.update_at(&bytes(28), 1, "", &now);
+        flush_ledger(&mut live, &mut retry, &mut warned);
+        assert_eq!(warned, first_warning);
+        std::fs::remove_dir(&file)?;
+        flush_ledger(&mut live, &mut retry, &mut warned);
+        assert!(retry.is_none() && warned.is_none());
+        assert_eq!(live.update_at(&bytes(31), 1, "", &now), (20, 40));
+        live.flush()?;
+        assert_eq!(TrafficLedger::open(&file)?.state(), live.state());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_reconnect_and_live_update_during_slow_backfill() -> Result<()> {
+        crate::init_tls_provider();
+        let dir = tempfile::tempdir()?;
+        let mut spool = SpoolStore::open(SpoolConfig::with_defaults(dir.path()))?;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let cfg = AgentConfig {
+            worker_url: format!("http://{}/update", listener.local_addr()?),
+            secret: "demo_token_placeholder".into(),
+            server_id: "demo".into(),
+            ..Default::default()
+        };
+        let (tx, rx) = watch::channel(None);
+        let worker = tokio::spawn(backfill_worker(spool.reader(), rx));
+        let now = Utc::now();
+        let ts = now.timestamp_millis() / 600_000 * 600_000 - 600_000;
+        let sample = MetricSample {
+            timestamp: ts,
+            ..Default::default()
+        };
+        persist_offline_samples(&mut spool, [sample.clone()], now)?;
+        assert!(timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err());
+        tx.send(Some(cfg.clone()))?;
+        let (mut slow, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+        let mut buf = [0u8; 4096];
+        let n = slow.read(&mut buf).await?;
+        assert!(buf[..n].starts_with(b"POST /api/agent/backfill "));
+        tx.send(None)?;
+        let payload = UpdatePayload {
+            id: cfg.server_id.clone(),
+            secret: cfg.secret.clone(),
+            name: None,
+            time: None,
+            metrics: sample,
+            collect_interval: 1,
+            report_interval: 1,
+            config_schema: Some("7".into()),
+            config_md5: None,
+            samples: vec![],
+        };
+        let reporter = HttpReporter::new();
+        let live = async {
+            let (mut stream, _) = listener.accept().await?;
+            let n = stream.read(&mut buf).await?;
+            assert!(buf[..n].starts_with(b"POST /update "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+        };
+        let (result, sent) = timeout(Duration::from_secs(5), async {
+            tokio::join!(reporter.post_update(&cfg, &payload, None), live)
+        })
+        .await?;
+        sent?;
+        assert!(matches!(result, HttpReportOutcome::Accepted { .. }));
+        assert!(!dir.path().join("cursor.json").exists());
+        tx.send(Some(cfg))?;
+        let ack =
+            serde_json::json!({"ok":true,"accepted":1,"deduplicated":0,"highest_bucket_ts":ts})
+                .to_string();
+        slow.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ack}",
+                ack.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        drop(tx);
+        timeout(Duration::from_secs(5), worker).await??;
+        assert_eq!(
+            CursorStore::open(dir.path())?
+                .current()
+                .last_history_bucket_ts,
+            ts
+        );
+        Ok(())
+    }
 }

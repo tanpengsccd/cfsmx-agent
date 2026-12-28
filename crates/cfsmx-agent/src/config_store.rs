@@ -1,8 +1,7 @@
 //! Atomic `KEY="VALUE"` configuration persistence compatible with legacy `cf-probe` `config.conf`.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -175,6 +174,10 @@ pub fn config_from_kv<S: std::hash::BuildHasher>(
             cfg.release_channel = ch;
         }
     }
+    cfg.spool_dir = values
+        .get("SPOOL_DIR")
+        .filter(|v| !v.trim().is_empty())
+        .map(Into::into);
     if let Some(v) = values.get("BACKFILL_URL") {
         v.trim().clone_into(&mut cfg.backfill_url);
     }
@@ -211,11 +214,6 @@ pub fn apply_dynamic_patch(cfg: &mut AgentConfig, patch: &DynamicConfigPatch) {
 
 /// Atomically writes `config.conf` with restricted permissions (`0600` on Unix).
 pub fn write_config(path: &Path, cfg: &AgentConfig) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-    }
-
     let mut content = String::with_capacity(512);
     let push_kv = |out: &mut String, k: &str, v: &str| {
         let escaped = v.replace('"', r#"\""#);
@@ -269,6 +267,14 @@ pub fn write_config(path: &Path, cfg: &AgentConfig) -> Result<()> {
     push_kv(&mut content, "UPDATE_PROXY", &cfg.update_proxy);
     push_kv(&mut content, "RELEASE_CHANNEL", &cfg.release_channel);
     push_kv(&mut content, "BACKFILL_URL", &cfg.backfill_url);
+    if let Some(dir) = &cfg.spool_dir {
+        let value = dir.to_str().context("离线目录必须为 UTF-8 路径")?;
+        anyhow::ensure!(
+            !value.contains(['\n', '\r']) && !value.trim().is_empty(),
+            "无效离线目录"
+        );
+        push_kv(&mut content, "SPOOL_DIR", value);
+    }
     let md5 = if cfg.config_md5.trim().is_empty() {
         "none"
     } else {
@@ -276,19 +282,6 @@ pub fn write_config(path: &Path, cfg: &AgentConfig) -> Result<()> {
     };
     push_kv(&mut content, "CONFIG_MD5", md5);
 
-    let tmp = path.with_extension("conf.tmp");
-    {
-        let mut file = File::create(&tmp)
-            .with_context(|| format!("failed to create temp config {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)
-        .with_context(|| format!("failed to commit config {}", path.display()))?;
+    cfsmx_storage::replace(path, content.as_bytes()).context("无法原子写入探针配置")?;
     Ok(())
 }

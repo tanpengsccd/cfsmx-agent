@@ -1,6 +1,5 @@
 //! `cfsmx-agent` CLI entry point (including native Windows Service SCM dispatcher).
 
-use std::fs::File;
 use std::io::{self, BufWriter};
 
 use anyhow::{Context, Result};
@@ -64,10 +63,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Install(args) => install_service(&args),
         Command::Uninstall(args) => uninstall_service(&args),
         Command::Status(args) => {
-            let mut paths = InstancePaths::resolve(&args.instance)?;
-            if let Some(cfg_override) = &args.config {
-                paths = paths.with_config_override(cfg_override);
-            }
+            let paths = InstancePaths::for_command(
+                &args.instance,
+                args.config.as_deref(),
+                args.spool_dir.as_deref(),
+            )?;
             let manager = detect_service_manager(&paths);
             let status = query_service_status(&paths);
             println!("Service  : {} ({})", paths.service_name, manager.as_str());
@@ -125,10 +125,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor(args) => {
-            let mut paths = InstancePaths::resolve(&args.instance)?;
-            if let Some(cfg_override) = &args.config {
-                paths = paths.with_config_override(cfg_override);
-            }
+            let paths = InstancePaths::for_command(
+                &args.instance,
+                args.config.as_deref(),
+                args.spool_dir.as_deref(),
+            )?;
             let report = run_doctor(&paths).await;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -138,8 +139,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Export(args) => {
-            let paths = InstancePaths::resolve(&args.instance)?;
-            let spool_dir = args.spool_dir.unwrap_or(paths.spool_dir);
+            let paths = InstancePaths::for_command(
+                &args.instance,
+                args.config.as_deref(),
+                args.spool_dir.as_deref(),
+            )?;
+            let spool_dir = paths.spool_dir;
             let store = SpoolStore::open(SpoolConfig::with_defaults(spool_dir))?;
             let from = args.from.as_deref().map(parse_utc_timestamp).transpose()?;
             let to = args.to.as_deref().map(parse_utc_timestamp).transpose()?;
@@ -149,7 +154,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             let opts = ExportOptions { from, to, format };
             let summary = if let Some(out_path) = args.output {
-                let file = File::create(&out_path)?;
+                let file = cfsmx_storage::output(&out_path)?;
                 export_samples(&store, &opts, BufWriter::new(file))?
             } else {
                 let stdout = io::stdout();

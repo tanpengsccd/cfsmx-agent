@@ -110,6 +110,7 @@ impl InstancePaths {
                 #[cfg(not(target_os = "macos"))]
                 let spool_dir = PathBuf::from("/var/lib").join(&service_name).join("spool");
 
+                let spool_dir = select_existing_spool(spool_dir, &config_dir);
                 let log_file = PathBuf::from("/var/log").join(format!("{service_name}.log"));
                 let systemd_unit_file =
                     PathBuf::from("/etc/systemd/system").join(format!("{service_name}.service"));
@@ -162,9 +163,46 @@ impl InstancePaths {
         }
     }
 
+    /// 诊断、导出和状态查询使用同一优先级。显式目录无需读取配置。
+    pub fn for_command(
+        instance: &str,
+        config: Option<&Path>,
+        spool: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let mut paths = Self::resolve(instance)?;
+        if let Some(config) = config {
+            paths = paths.with_config_override(config);
+        }
+        if let Some(dir) = spool {
+            paths.set_cli_spool_dir(dir)?;
+        } else if paths.config_file.try_exists()? {
+            if let Some(dir) = crate::config_store::read_config(&paths.config_file)?.spool_dir {
+                paths.set_spool_dir(&dir)?;
+            }
+        }
+        Ok(paths)
+    }
+
+    /// 命令行相对路径沿用 export 的工作目录语义。安装服务时保存绝对路径。
+    pub fn set_cli_spool_dir(&mut self, dir: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(!dir.as_os_str().is_empty(), "离线目录不能为空");
+        self.spool_dir = std::path::absolute(dir)?;
+        Ok(())
+    }
+
+    /// 相对路径相对于配置目录，服务管理器切换工作目录不会改变含义。
+    pub fn set_spool_dir(&mut self, dir: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(!dir.as_os_str().is_empty(), "离线目录不能为空");
+        self.spool_dir = self.config_dir.join(dir);
+        Ok(())
+    }
+
     /// Overrides the config file (and derives sibling `traffic.json` and `spool/` when needed).
     #[must_use]
     pub fn with_config_override(mut self, config_path: &Path) -> Self {
+        if config_path == self.config_file {
+            return self;
+        }
         self.config_file = config_path.to_path_buf();
         if let Some(parent) = config_path.parent() {
             self.config_dir = parent.to_path_buf();
@@ -172,6 +210,30 @@ impl InstancePaths {
             self.spool_dir = parent.join("spool");
         }
         self
+    }
+}
+
+// 旧服务显式传入默认配置时写到了配置旁的 spool。沿用非空旧目录，不移动文件或合并游标。
+#[cfg(any(not(windows), test))]
+fn select_existing_spool(default: PathBuf, config_dir: &Path) -> PathBuf {
+    let legacy = config_dir.join("spool");
+    let populated = |path: &Path| {
+        path.join("cursor.json").is_file()
+            || std::fs::read_dir(path).is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(cfsmx_spool::store::is_shard_name)
+                })
+            })
+    };
+    if legacy != default && populated(&legacy) {
+        if populated(&default) {
+            tracing::warn!("两个离线目录均有数据，沿用旧服务目录。可用 --spool-dir 指定另一目录");
+        }
+        legacy
+    } else {
+        default
     }
 }
 
@@ -211,4 +273,30 @@ pub fn default_legacy_cf_probe_roots() -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_state_keeps_precedence_without_moving_files() -> std::io::Result<()> {
+        let d = tempfile::tempdir()?;
+        let canonical = d.path().join("state");
+        let config = d.path().join("etc");
+        let old = config.join("spool");
+        std::fs::create_dir_all(&old)?;
+        std::fs::create_dir_all(&canonical)?;
+        std::fs::write(old.join("notes"), "unrelated")?;
+        assert_eq!(select_existing_spool(canonical.clone(), &config), canonical);
+        std::fs::write(old.join("2026-12-01.jsonl.gz"), "data")?;
+        assert_eq!(select_existing_spool(canonical.clone(), &config), old);
+        std::fs::write(canonical.join("cursor.json"), "other")?;
+        assert_eq!(select_existing_spool(canonical.clone(), &config), old);
+        assert_eq!(
+            std::fs::read_to_string(canonical.join("cursor.json"))?,
+            "other"
+        );
+        Ok(())
+    }
 }

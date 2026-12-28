@@ -7,7 +7,7 @@ pub mod export;
 pub mod store;
 
 pub use cursor::{BackfillCursor, CursorStore};
-pub use downsample::{build_daily_rollup_batches, build_history_batches};
+pub use downsample::{build_daily_rollup_batches, build_history_batches, BackfillIndex};
 pub use export::{export_samples, ExportFormat, ExportOptions, ExportSummary};
 pub use store::{
     DiskSpaceInfo, DiskSpaceProvider, PatrolReport, SpoolConfig, SpoolError, SpoolStore,

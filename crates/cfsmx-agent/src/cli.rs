@@ -79,6 +79,9 @@ pub struct ConnectionFlags {
     /// Explicit config file path override.
     #[arg(long)]
     pub config: Option<PathBuf>,
+    /// 显式指定本实例的离线数据目录。
+    #[arg(long)]
+    pub spool_dir: Option<PathBuf>,
     /// Optional explicit backfill endpoint URL override.
     #[arg(long)]
     pub backfill_url: Option<String>,
@@ -163,6 +166,9 @@ pub struct InstanceArgs {
     /// Explicit config file path override.
     #[arg(long)]
     pub config: Option<PathBuf>,
+    /// 显式指定本实例的离线数据目录。
+    #[arg(long)]
+    pub spool_dir: Option<PathBuf>,
 }
 
 /// Arguments for `migrate`.
@@ -194,6 +200,9 @@ pub struct DoctorArgs {
     /// Explicit config file path override.
     #[arg(long)]
     pub config: Option<PathBuf>,
+    /// 显式指定本实例的离线数据目录。
+    #[arg(long)]
+    pub spool_dir: Option<PathBuf>,
     /// Output machine-readable JSON report.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -215,6 +224,9 @@ pub struct ExportArgs {
     /// Named instance slug.
     #[arg(long, default_value = "")]
     pub instance: String,
+    /// 与 run 命令使用同一配置路径。
+    #[arg(long)]
+    pub config: Option<PathBuf>,
     /// Explicit spool directory override.
     #[arg(long)]
     pub spool_dir: Option<PathBuf>,

@@ -157,12 +157,13 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cfsmx-agent"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "cfsmx-collect",
  "cfsmx-protocol",
  "cfsmx-spool",
+ "cfsmx-storage",
  "chrono",
  "clap",
  "futures-util",
@@ -186,9 +187,10 @@ dependencies = [
 
 [[package]]
 name = "cfsmx-collect"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "cfsmx-protocol",
+ "cfsmx-storage",
  "chrono",
  "reqwest",
  "serde",
@@ -202,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "cfsmx-protocol"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "hex",
  "md-5",
@@ -214,9 +216,10 @@ dependencies = [
 
 [[package]]
 name = "cfsmx-spool"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "cfsmx-protocol",
+ "cfsmx-storage",
  "chrono",
  "flate2",
  "serde",
@@ -225,6 +228,14 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "cfsmx-storage"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

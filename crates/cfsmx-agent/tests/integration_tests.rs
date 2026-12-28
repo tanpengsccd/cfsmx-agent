@@ -441,6 +441,35 @@ fn migrates_only_matching_legacy_cf_probe_and_leaves_other_panel_untouched() {
         .expect("paths")
         .with_config_override(&target_dir.path().join("config.conf"));
 
+    #[cfg(unix)]
+    let files = [
+        legacy_match.join("config.conf"),
+        legacy_match.join("traffic.dat"),
+        legacy_other.join("config.conf"),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in &files {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("permissions");
+        }
+        migrate_matching_legacy(
+            &[root.path().to_path_buf()],
+            None,
+            Some("https://example.com/update/"),
+            &target_paths,
+            true,
+            false,
+        )
+        .expect("dry run");
+        for path in &files {
+            assert_eq!(
+                fs::metadata(path).expect("dry run").permissions().mode() & 0o777,
+                0o644
+            );
+        }
+    }
+
     let report = migrate_matching_legacy(
         &[root.path().to_path_buf()],
         None,
@@ -467,6 +496,21 @@ fn migrates_only_matching_legacy_cf_probe_and_leaves_other_panel_untouched() {
     let migrated_ledger = TrafficLedger::open(&target_paths.traffic_file).expect("open ledger");
     assert_eq!(migrated_ledger.state().rx_period, 987_654_321);
     assert_eq!(migrated_ledger.state().tx_period, 123_456_789);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in files.iter().zip([0o600, 0o600, 0o644]) {
+            assert_eq!(
+                fs::metadata(path)
+                    .expect("permissions")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                mode
+            );
+        }
+    }
 
     // Other panel's config.conf remains completely untouched
     let other_still = read_config(&legacy_other.join("config.conf")).expect("other intact");

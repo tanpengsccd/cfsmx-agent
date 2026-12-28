@@ -8,7 +8,8 @@ use cfsmx_protocol::{
 };
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
-use crate::store::{DiskSpaceProvider, SpoolError, SpoolStore};
+use crate::store::{DiskSpaceProvider, ShardInfo, SpoolError, SpoolStore};
+use crate::BackfillCursor;
 
 const RECENT_HISTORY_WINDOW_DAYS: i64 = 7;
 
@@ -49,10 +50,141 @@ impl AvgAcc {
     }
 }
 
-/// Builds ordered `tier = "history"` backfill batches from shards within the last 7 days
-/// that have `bucket_ts > after_bucket_ts`.
-///
-/// `bucket_seconds` is clamped to `300..=900` (5–15 minutes, default 600s).
+#[derive(Debug)]
+struct CachedDay {
+    shard: ShardInfo,
+    width_ms: i64,
+    points: Vec<BackfillPoint>,
+}
+
+/// 只保留按桶聚合后的数据。游标、开桶和 UTC 日界在每次选批时重新判断。
+#[derive(Debug, Default)]
+pub struct BackfillIndex {
+    days: BTreeMap<NaiveDate, CachedDay>,
+    reads: u64,
+}
+
+impl BackfillIndex {
+    /// 实际打开压缩分片的次数，包括缓存失效后的重读。
+    #[must_use]
+    pub const fn reads(&self) -> u64 {
+        self.reads
+    }
+
+    /// 按时间顺序返回单批，history 优先。读取失败时绝不越过缺口。
+    pub fn next_batch<P: DiskSpaceProvider>(
+        &mut self,
+        store: &SpoolStore<P>,
+        now: DateTime<Utc>,
+        cursor: &BackfillCursor,
+        bucket_seconds: u32,
+        limit: usize,
+    ) -> Result<Vec<BackfillPoint>, SpoolError> {
+        let shards = store.list_shards()?;
+        self.days
+            .retain(|date, _| shards.binary_search_by_key(date, |s| s.date).is_ok());
+        let points = self.select(
+            store,
+            &shards,
+            now,
+            cursor.last_history_bucket_ts,
+            bucket_seconds.clamp(300, 900),
+            limit,
+        )?;
+        if !points.is_empty() {
+            return Ok(points);
+        }
+        self.select(
+            store,
+            &shards,
+            now,
+            cursor.last_daily_rollup_ts,
+            86_400,
+            limit,
+        )
+    }
+
+    fn select<P: DiskSpaceProvider>(
+        &mut self,
+        store: &SpoolStore<P>,
+        shards: &[ShardInfo],
+        now: DateTime<Utc>,
+        after: i64,
+        seconds: u32,
+        limit: usize,
+    ) -> Result<Vec<BackfillPoint>, SpoolError> {
+        let daily = seconds == 86_400;
+        let width_ms = i64::from(seconds) * 1000;
+        let open = now.timestamp_millis().div_euclid(width_ms) * width_ms;
+        let cutoff = (now - Duration::days(RECENT_HISTORY_WINDOW_DAYS)).date_naive();
+        let mut batch = Vec::new();
+        for shard in shards {
+            // 面板实际允许 8/366 个连续日。按 UTC 日期分层（含第 7 天）保留不足一天的边界余量。
+            if (shard.date < cutoff) != daily || shard.date > now.date_naive() {
+                continue;
+            }
+            let start = date_start_ms(shard.date);
+            if daily && (start <= after || start < (now - Duration::days(366)).timestamp_millis()) {
+                continue;
+            }
+            if !daily && start + 86_400_000 <= after {
+                continue;
+            }
+            if !self
+                .days
+                .get(&shard.date)
+                .is_some_and(|c| c.shard == *shard && c.width_ms == width_ms)
+            {
+                self.reads += 1;
+                let mut samples = store.read_shard_resilient(shard)?;
+                samples.retain(|s| {
+                    s.timestamp > 0 && (start..start + 86_400_000).contains(&s.timestamp)
+                });
+                samples.sort_by_key(|s| s.timestamp);
+                let points = if samples.is_empty() {
+                    Vec::new()
+                } else if daily {
+                    vec![BackfillPoint::DailyRollup(aggregate_daily_rollup(
+                        shard.date, start, &samples,
+                    ))]
+                } else {
+                    samples
+                        .chunk_by(|a, b| a.timestamp / width_ms == b.timestamp / width_ms)
+                        .map(|group| {
+                            BackfillPoint::History(aggregate_history_bucket(
+                                group[0].timestamp / width_ms * width_ms,
+                                group,
+                            ))
+                        })
+                        .collect()
+                };
+                self.days.insert(
+                    shard.date,
+                    CachedDay {
+                        shard: shard.clone(),
+                        width_ms,
+                        points,
+                    },
+                );
+            }
+            let points = &self.days[&shard.date].points;
+            let begin = points.partition_point(|point| point.bucket_ts() <= after);
+            batch.extend(
+                points[begin..]
+                    .iter()
+                    .take_while(|p| p.bucket_ts() < open)
+                    .take(limit - batch.len())
+                    .cloned(),
+            );
+            if batch.len() == limit {
+                break;
+            }
+        }
+        Ok(batch)
+    }
+}
+
+/// 构造近期已关闭的历史桶。离线工具与常驻调度器共用分层和排序规则。
 pub fn build_history_batches<P: DiskSpaceProvider>(
     store: &SpoolStore<P>,
     now: DateTime<Utc>,
@@ -60,67 +192,32 @@ pub fn build_history_batches<P: DiskSpaceProvider>(
     bucket_seconds: u32,
     max_points_per_batch: usize,
 ) -> Result<Vec<Vec<BackfillPoint>>, SpoolError> {
-    let bucket_secs = i64::from(bucket_seconds.clamp(300, 900));
-    let bucket_ms = bucket_secs * 1000;
-    let cutoff_date = (now - Duration::days(RECENT_HISTORY_WINDOW_DAYS)).date_naive();
-    // Never backfill the currently open bucket to preserve bucket completeness/idempotency
-    let current_open_bucket = (now.timestamp_millis() / bucket_ms) * bucket_ms;
-
-    let mut buckets: BTreeMap<i64, Vec<MetricSample>> = BTreeMap::new();
-    for shard in store.list_shards()? {
-        if shard.date < cutoff_date {
-            continue;
-        }
-        for sample in store.read_shard_resilient(&shard)? {
-            if sample.timestamp <= 0 {
-                continue;
-            }
-            let bucket_ts = (sample.timestamp / bucket_ms) * bucket_ms;
-            if bucket_ts <= after_bucket_ts || bucket_ts >= current_open_bucket {
-                continue;
-            }
-            buckets.entry(bucket_ts).or_default().push(sample);
-        }
-    }
-
-    let points: Vec<BackfillPoint> = buckets
-        .into_iter()
-        .map(|(bucket_ts, samples)| {
-            BackfillPoint::History(aggregate_history_bucket(bucket_ts, &samples))
-        })
-        .collect();
-
+    let points = BackfillIndex::default().select(
+        store,
+        &store.list_shards()?,
+        now,
+        after_bucket_ts,
+        bucket_seconds.clamp(300, 900),
+        usize::MAX,
+    )?;
     Ok(chunk_points(points, max_points_per_batch.max(1)))
 }
 
-/// Builds ordered `tier = "daily_rollup"` backfill batches from shards older than 7 days
-/// (up to `max_age_days`) that have `bucket_ts > after_bucket_ts`.
+/// 构造超过七个 UTC 日期的日汇总。
 pub fn build_daily_rollup_batches<P: DiskSpaceProvider>(
     store: &SpoolStore<P>,
     now: DateTime<Utc>,
     after_bucket_ts: i64,
     max_points_per_batch: usize,
 ) -> Result<Vec<Vec<BackfillPoint>>, SpoolError> {
-    let recent_cutoff = (now - Duration::days(RECENT_HISTORY_WINDOW_DAYS)).date_naive();
-    let mut points = Vec::new();
-
-    for shard in store.list_shards()? {
-        if shard.date >= recent_cutoff {
-            continue;
-        }
-        let bucket_ts = date_start_ms(shard.date);
-        if bucket_ts <= after_bucket_ts {
-            continue;
-        }
-        let samples = store.read_shard_resilient(&shard)?;
-        if samples.is_empty() {
-            continue;
-        }
-        points.push(BackfillPoint::DailyRollup(aggregate_daily_rollup(
-            shard.date, bucket_ts, &samples,
-        )));
-    }
-
+    let points = BackfillIndex::default().select(
+        store,
+        &store.list_shards()?,
+        now,
+        after_bucket_ts,
+        86_400,
+        usize::MAX,
+    )?;
     Ok(chunk_points(points, max_points_per_batch.max(1)))
 }
 

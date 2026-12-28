@@ -1,0 +1,647 @@
+//! 实际本机 HTTP、磁盘故障与灰度升级回归。
+
+use cfsmx_agent::backfill::{BackfillScheduler, BackfillStepOutcome};
+use cfsmx_agent::paths::InstancePaths;
+use cfsmx_collect::{NetBytes, TrafficLedger};
+use cfsmx_protocol::{AgentConfig, BackfillRequest, BackfillTier, MetricSample};
+use cfsmx_spool::{CursorStore, SpoolConfig, SpoolStore};
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use std::fs;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+fn instant() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 27, 3, 0, 0).unwrap()
+}
+
+fn sample(at: DateTime<Utc>) -> MetricSample {
+    MetricSample {
+        timestamp: at.timestamp_millis(),
+        cpu: 11.5,
+        ..MetricSample::default()
+    }
+}
+
+async fn panel() -> std::io::Result<(TcpListener, AgentConfig)> {
+    cfsmx_agent::init_tls_provider();
+    let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let cfg = AgentConfig {
+        server_id: "demo".into(),
+        secret: "demo_token_placeholder".into(),
+        worker_url: format!("http://{}/update", socket.local_addr()?),
+        ..AgentConfig::default()
+    };
+    Ok((socket, cfg))
+}
+
+async fn receive(listener: &TcpListener) -> anyhow::Result<(TcpStream, BackfillRequest)> {
+    tokio::time::timeout(Duration::from_secs(5), receive_request(listener)).await?
+}
+
+// 调度器测试会主动推进 Tokio 时钟，服务端不能跨越模拟的退避计时。
+async fn receive_request(listener: &TcpListener) -> anyhow::Result<(TcpStream, BackfillRequest)> {
+    let (mut stream, _) = listener.accept().await?;
+    let mut buf = Vec::new();
+    loop {
+        assert!(stream.read_buf(&mut buf).await? > 0);
+        if let Some(pos) = buf.windows(4).position(|s| s == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+            assert!(head.starts_with("post /api/agent/backfill "));
+            assert!(head.contains("x-agent-config-schema: 7"));
+            let size: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .ok_or_else(|| anyhow::anyhow!("missing content length"))?
+                .parse()?;
+            if buf.len() >= pos + 4 + size {
+                let req: BackfillRequest = serde_json::from_slice(&buf[pos + 4..])?;
+                assert!(req.skip_alerts);
+                assert_eq!(req.schema_version, 1);
+                return Ok((stream, req));
+            }
+        }
+    }
+}
+
+async fn reply(mut stream: TcpStream, code: u16, body: &str) -> std::io::Result<()> {
+    let msg = format!(
+        "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(msg.as_bytes()).await
+}
+
+fn ack(count: usize, dedup: usize, highest: i64) -> String {
+    serde_json::json!({"ok":true,"accepted":count,"deduplicated":dedup,"highest_bucket_ts":highest,"retry_after_sec":0}).to_string()
+}
+
+#[tokio::test]
+async fn strict_ack_and_idempotent_replay() {
+    let dir = tempdir().expect("temp");
+    let now = instant();
+    let mut store = SpoolStore::open(SpoolConfig::with_defaults(dir.path())).expect("store");
+    for mins in [10, 20, 15] {
+        store
+            .push(sample(now - TimeDelta::minutes(mins)), now)
+            .expect("push");
+    }
+    store.flush_at(now).expect("flush");
+    let high = (now - TimeDelta::minutes(10)).timestamp_millis();
+    let (listener, cfg) = panel().await.expect("本机 HTTP");
+    let invalid = vec![
+        String::new(),
+        "{".into(),
+        "{}".into(),
+        ack(2, 0, high).replace("true", "false"),
+        ack(2, 0, high).replace("\"deduplicated\":0,", ""),
+        ack(1, 0, high),
+        ack(3, 0, high),
+        ack(1, 2, high),
+        ack(2, 0, high - 600_000),
+        ack(2, 0, high + 600_000),
+        ack(2, 0, high).replace(&high.to_string(), "null"),
+        ack(usize::MAX, 1, high),
+    ];
+    let n = invalid.len();
+    let host = tokio::spawn(async move {
+        for body in invalid.into_iter().chain([ack(0, 2, high)]) {
+            let (stream, req) = receive(&listener).await.expect("本机 HTTP");
+            assert_eq!(req.points.len(), 2);
+            assert_eq!(req.points[0].bucket_ts(), high - 600_000);
+            assert_eq!(req.points[1].bucket_ts(), high);
+            reply(stream, 200, &body).await.expect("本机 HTTP");
+        }
+    });
+    for i in 0..=n {
+        let mut cursor = CursorStore::open(dir.path()).expect("cursor");
+        let event = BackfillScheduler::new()
+            .tick(&cfg, &store, &mut cursor, now)
+            .await;
+        if i < n {
+            assert!(
+                matches!(event, BackfillStepOutcome::Backoff { .. }),
+                "bad response {i}: {event:?}"
+            );
+            assert_eq!(cursor.current().last_history_bucket_ts, 0);
+            assert!(!dir.path().join("cursor.json").exists());
+        } else {
+            assert!(matches!(
+                event,
+                BackfillStepOutcome::Uploaded {
+                    deduplicated: 2,
+                    ..
+                }
+            ));
+            assert_eq!(cursor.current().last_history_bucket_ts, high);
+        }
+    }
+    host.await.expect("host");
+}
+
+#[test]
+fn cursor_commit_is_durable_before_visible() {
+    let dir = tempdir().expect("temp");
+    let mut cursor = CursorStore::open(dir.path()).expect("cursor");
+    let path = dir.path().join("cursor.json");
+    fs::create_dir(&path).expect("inject");
+    assert!(cursor.advance_history(600_000).is_err());
+    assert!(cursor.advance_daily_rollup(86_400_000).is_err());
+    assert_eq!(cursor.current().last_history_bucket_ts, 0);
+    assert_eq!(cursor.current().last_daily_rollup_ts, 0);
+    fs::remove_dir(&path).expect("heal");
+    cursor.advance_history(600_000).expect("retry");
+    cursor.advance_history(1).expect("stale");
+    cursor.advance_daily_rollup(86_400_000).expect("retry");
+    assert_eq!(
+        CursorStore::open(dir.path()).expect("reopen").current(),
+        cursor.current()
+    );
+    fs::write(&path, "{").expect("damage");
+    let replay = CursorStore::open(dir.path()).expect("replay");
+    assert_eq!(replay.current().last_history_bucket_ts, 0);
+    assert!(dir.path().join("corrupt").is_dir());
+}
+
+#[test]
+fn ledger_retry_and_corrupt_recovery_keep_month() {
+    let dir = tempdir().expect("temp");
+    let path = dir.path().join("traffic.json");
+    let mut ledger = TrafficLedger::open(&path).expect("ledger");
+    let bytes = |rx| NetBytes {
+        rx,
+        tx: rx * 2,
+        fingerprint: "demo".into(),
+    };
+    ledger.update_at(&bytes(100), 1, "", &instant());
+    ledger.update_at(&bytes(150), 1, "", &instant());
+    ledger.flush().expect("first");
+    fs::remove_file(&path).expect("remove fixture");
+    fs::create_dir(&path).expect("inject");
+    ledger.update_at(&bytes(200), 1, "", &instant());
+    assert!(ledger.flush().is_err());
+    assert_eq!(ledger.update_at(&bytes(225), 1, "", &instant()), (125, 250));
+    fs::remove_dir(&path).expect("heal");
+    ledger.flush().expect("retry");
+    assert_eq!(
+        TrafficLedger::open(&path).expect("reopen").state(),
+        ledger.state()
+    );
+    fs::write(&path, "{").expect("damage");
+    let mut restored = TrafficLedger::open(&path).expect("backup");
+    assert_eq!(
+        restored.update_at(&bytes(240), 1, "", &instant()),
+        (140, 280)
+    );
+    assert!(dir.path().join("corrupt").is_dir());
+    let next = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    assert_eq!(restored.update_at(&bytes(245), 1, "", &next), (5, 10));
+}
+
+#[test]
+fn config_override_preserves_default_and_custom_paths() {
+    let dir = tempdir().expect("temp");
+    let mut paths = InstancePaths::resolve("demo").expect("paths");
+    let config = dir.path().join("etc/config.conf");
+    paths.config_dir = dir.path().join("etc");
+    paths.config_file = config.clone();
+    paths.spool_dir = dir.path().join("state/spool");
+    assert_eq!(
+        paths.clone().with_config_override(&config).spool_dir,
+        paths.spool_dir
+    );
+    assert_eq!(
+        paths
+            .with_config_override(&dir.path().join("other/demo.conf"))
+            .spool_dir,
+        dir.path().join("other/spool")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn private_files_do_not_follow_links_or_touch_neighbors() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempdir().expect("temp");
+    let d = dir.path();
+    let now = instant();
+    let unrelated = d.join("notes");
+    fs::write(&unrelated, "unchanged").expect("file");
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o644)).expect("permissions");
+    let shard = d.join("2026-12-27.jsonl.gz");
+    let mut store = SpoolStore::open(SpoolConfig::with_defaults(d)).expect("open");
+    store.push(sample(now), now).expect("push");
+    assert_eq!(
+        store.flush_at(now).expect("flush"),
+        cfsmx_spool::WriteOutcome::Flushed(1)
+    );
+    let mut cursor = CursorStore::open(d).expect("cursor");
+    cursor.advance_history(600_000).expect("commit");
+    let config = d.join("config.conf");
+    cfsmx_agent::config_store::write_config(&config, &AgentConfig::default()).expect("config");
+    let mut ledger = TrafficLedger::open(d.join("traffic.json")).expect("ledger");
+    ledger.update_at(&NetBytes::default(), 1, "", &now);
+    ledger.flush().expect("save");
+    let mode =
+        |p: &std::path::Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+    for name in [
+        "2026-12-27.jsonl.gz",
+        "cursor.json",
+        "traffic.json",
+        "traffic.json.bak",
+        "config.conf",
+    ] {
+        assert_eq!(mode(&d.join(name)), 0o600, "{name}");
+    }
+    for name in [
+        "2026-12-27.jsonl.gz",
+        "cursor.json",
+        "traffic.json",
+        "traffic.json.bak",
+    ] {
+        fs::set_permissions(d.join(name), fs::Permissions::from_mode(0o644)).expect("legacy");
+    }
+    let corrupt = d.join("corrupt");
+    fs::create_dir(&corrupt).expect("old quarantine");
+    let archived = corrupt.join("2026-12-27.jsonl.gz.1700000000");
+    let neighbor = corrupt.join("notes.1700000000");
+    for name in [&archived, &neighbor] {
+        fs::write(name, "old").expect("fixture");
+        fs::set_permissions(name, fs::Permissions::from_mode(0o644)).expect("permissions");
+    }
+    store.protect_shards().expect("repair");
+    assert_eq!(mode(&archived), 0o600);
+    assert_eq!(mode(&neighbor), 0o644);
+    TrafficLedger::open(d.join("traffic.json")).expect("repair");
+    for name in [
+        "2026-12-27.jsonl.gz",
+        "cursor.json",
+        "traffic.json",
+        "traffic.json.bak",
+    ] {
+        assert_eq!(mode(&d.join(name)), 0o600);
+    }
+    fs::remove_file(&shard).expect("remove");
+    symlink(&unrelated, &shard).expect("link");
+    store.push(sample(now), now).expect("push");
+    assert!(store.flush_at(now).is_err());
+    fs::remove_file(&shard).expect("unlink");
+    fs::hard_link(&unrelated, &shard).expect("hard link");
+    store.push(sample(now), now).expect("push");
+    assert!(store.flush_at(now).is_err());
+    assert_eq!(fs::read_to_string(&unrelated).expect("notes"), "unchanged");
+    assert_eq!(mode(&unrelated), 0o644);
+}
+
+#[tokio::test]
+async fn large_shard_idle_then_append_rotate_close_and_age() {
+    let dir = tempdir().expect("temp");
+    let now = instant();
+    let mut scfg = SpoolConfig::with_defaults(dir.path());
+    scfg.flush_batch_size = 20_000;
+    let mut spool = SpoolStore::open(scfg.clone()).expect("store");
+    let mut cursor = CursorStore::open(dir.path()).expect("cursor");
+    let (listener, cfg) = panel().await.expect("本机 HTTP");
+    for i in 0..10_000 {
+        let mut point = sample(now + TimeDelta::milliseconds(i));
+        point.net_rx = i as u64;
+        spool.push(point, now).expect("push");
+    }
+    spool.flush_at(now).expect("member 1");
+    let mut sched = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 24);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        sched.tick(&cfg, &spool, &mut cursor, now).await,
+        BackfillStepOutcome::Idle
+    );
+    let cold = start.elapsed();
+    assert_eq!(sched.shard_reads(), 1);
+    let warm = std::time::Instant::now();
+    for i in 1..=12 {
+        assert_eq!(
+            sched
+                .tick(&cfg, &spool, &mut cursor, now + TimeDelta::seconds(i))
+                .await,
+            BackfillStepOutcome::Idle
+        );
+    }
+    let idle = warm.elapsed();
+    assert_eq!(sched.shard_reads(), 1, "空闲重复读取");
+    eprintln!("10000 samples, cold {cold:?}, 12 idle ticks {idle:?}");
+    assert!(idle < cold * 4, "repeated decode");
+    let mut writer = SpoolStore::open(scfg).expect("external writer");
+    writer
+        .push(sample(now + TimeDelta::seconds(50)), now)
+        .expect("push");
+    writer.flush_at(now).expect("member 2");
+    let host = tokio::spawn(async move {
+        for (i, count) in [10001, 1, 10001].into_iter().enumerate() {
+            let (stream, req) = receive(&listener).await.expect("本机 HTTP");
+            assert_eq!(req.points.len(), 1);
+            assert_eq!(
+                req.tier,
+                if i == 2 {
+                    BackfillTier::DailyRollup
+                } else {
+                    BackfillTier::History
+                }
+            );
+            let point = &req.points[0];
+            assert_eq!(
+                serde_json::to_value(point).expect("point")["sample_count"],
+                count
+            );
+            reply(stream, 200, &ack(1, 0, point.bucket_ts()))
+                .await
+                .expect("本机 HTTP");
+        }
+    });
+    let close = now + TimeDelta::minutes(10);
+    assert_eq!(
+        sched
+            .tick(
+                &cfg,
+                &spool,
+                &mut cursor,
+                close - TimeDelta::milliseconds(1)
+            )
+            .await,
+        BackfillStepOutcome::Idle
+    );
+    assert!(matches!(
+        sched.tick(&cfg, &spool, &mut cursor, close).await,
+        BackfillStepOutcome::Uploaded { .. }
+    ));
+    let tomorrow = now + TimeDelta::days(1);
+    writer.push(sample(tomorrow), tomorrow).expect("rotate");
+    writer.flush_at(tomorrow).expect("flush");
+    assert!(matches!(
+        sched
+            .tick(&cfg, &spool, &mut cursor, tomorrow + TimeDelta::minutes(10))
+            .await,
+        BackfillStepOutcome::Uploaded { .. }
+    ));
+    let midnight = now + TimeDelta::days(8) - TimeDelta::hours(3);
+    assert_eq!(
+        sched
+            .tick(
+                &cfg,
+                &spool,
+                &mut cursor,
+                midnight - TimeDelta::milliseconds(1)
+            )
+            .await,
+        BackfillStepOutcome::Idle
+    );
+    assert!(matches!(
+        sched.tick(&cfg, &spool, &mut cursor, midnight).await,
+        BackfillStepOutcome::Uploaded {
+            tier: BackfillTier::DailyRollup,
+            ..
+        }
+    ));
+    host.await.expect("host");
+}
+
+#[tokio::test]
+async fn permanent_and_transient_errors_are_panel_scoped() {
+    let dir = tempdir().expect("temp");
+    let mut spool = SpoolStore::open(SpoolConfig::with_defaults(dir.path())).expect("store");
+    let now = instant();
+    let point = now - TimeDelta::minutes(10);
+    spool.push(sample(point), now).expect("push");
+    spool.flush_at(now).expect("flush");
+    let mut cursor = CursorStore::open(dir.path()).expect("cursor");
+    let (listener, cfg) = panel().await.expect("本机 HTTP");
+    let (second, other) = panel().await.expect("本机 HTTP");
+    let host = tokio::spawn(async move {
+        for code in [400, 401, 403, 422, 404, 405, 408, 429, 503] {
+            let (stream, _) = receive(&listener).await.expect("本机 HTTP");
+            reply(stream, code, "{}").await.expect("本机 HTTP");
+        }
+        let (stream, _) = receive(&second).await.expect("本机 HTTP");
+        reply(stream, 200, &ack(1, 0, point.timestamp_millis()))
+            .await
+            .expect("本机 HTTP");
+    });
+    let mut last = BackfillScheduler::new();
+    for status in [400, 401, 403, 422, 404, 405, 408, 429, 503] {
+        let mut scheduler = BackfillScheduler::new();
+        let result = scheduler.tick(&cfg, &spool, &mut cursor, now).await;
+        match status {
+            404 | 405 => assert_eq!(result, BackfillStepOutcome::UnsupportedPanel),
+            408 | 429 | 503 => assert!(matches!(
+                result,
+                BackfillStepOutcome::Backoff {
+                    retry_after_secs: 60
+                }
+            )),
+            _ => assert!(matches!(
+                result,
+                BackfillStepOutcome::Backoff {
+                    retry_after_secs: 21600
+                }
+            )),
+        }
+        assert_eq!(
+            scheduler.tick(&cfg, &spool, &mut cursor, now).await,
+            BackfillStepOutcome::Deferred
+        );
+        assert_eq!(cursor.current().last_history_bucket_ts, 0);
+        last = scheduler;
+    }
+    assert!(matches!(
+        last.tick(&other, &spool, &mut cursor, now).await,
+        BackfillStepOutcome::Uploaded { .. }
+    ));
+    host.await.expect("host");
+}
+
+#[tokio::test]
+async fn retries_replay_only_the_first_uncommitted_bucket() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let now = instant();
+    let mut spool = SpoolStore::open(SpoolConfig::with_defaults(root.path()))?;
+    let mut cursor = CursorStore::open(root.path())?;
+    for mins in [10, 20] {
+        spool.push(sample(now - TimeDelta::minutes(mins)), now)?;
+    }
+    spool.flush_at(now)?;
+    let (listener, cfg) = panel().await?;
+    let first = (now - TimeDelta::minutes(20)).timestamp_millis();
+    let host = tokio::spawn(async move {
+        for (i, code) in [422, 429, 204, 200, 200, 200].into_iter().enumerate() {
+            let (mut stream, req) = receive_request(&listener).await?;
+            let ts = if i == 5 { first + 600_000 } else { first };
+            assert_eq!(req.points.len(), 1);
+            assert_eq!(req.points[0].bucket_ts(), ts);
+            if code == 429 {
+                stream.write_all(b"HTTP/1.1 429 Test\r\nRetry-After: 45\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            } else {
+                let body = match i {
+                    3 | 5 => ack(1, 0, ts),
+                    4 => ack(0, 1, ts),
+                    _ => String::new(),
+                };
+                reply(stream, code, &body).await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let mut sched = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 1);
+    let path = root.path().join("cursor.json");
+    for (i, expected) in [21600, 45, 120, 240].into_iter().enumerate() {
+        if i == 3 {
+            fs::create_dir(&path)?;
+        }
+        assert_eq!(
+            sched.tick(&cfg, &spool, &mut cursor, now).await,
+            BackfillStepOutcome::Backoff {
+                retry_after_secs: expected
+            }
+        );
+        if i == 3 {
+            fs::remove_dir(&path)?;
+        }
+        assert_eq!(cursor.current().last_history_bucket_ts, 0);
+        assert_eq!(
+            sched.tick(&cfg, &spool, &mut cursor, now).await,
+            BackfillStepOutcome::Deferred
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(expected + 1)).await;
+        tokio::time::resume();
+    }
+    assert!(matches!(
+        sched.tick(&cfg, &spool, &mut cursor, now).await,
+        BackfillStepOutcome::Uploaded {
+            accepted: 0,
+            deduplicated: 1,
+            ..
+        }
+    ));
+    assert_eq!(sched.shard_reads(), 1);
+    let mut resumed = CursorStore::open(root.path())?;
+    assert_eq!(resumed.current().last_history_bucket_ts, first);
+    let mut fresh = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 1);
+    assert!(matches!(
+        fresh.tick(&cfg, &spool, &mut resumed, now).await,
+        BackfillStepOutcome::Uploaded { accepted: 1, .. }
+    ));
+    assert_eq!(resumed.current().last_history_bucket_ts, first + 600_000);
+    assert_eq!(
+        fresh.tick(&cfg, &spool, &mut resumed, now).await,
+        BackfillStepOutcome::Idle
+    );
+    host.await??;
+    Ok(())
+}
+
+#[test]
+fn explicit_spool_overrides_local_config_and_export_reads_its_members() -> anyhow::Result<()> {
+    use cfsmx_agent::config_store::{read_config, write_config};
+    use std::process::Command;
+    let root = tempdir()?;
+    let config = root.path().join("config.conf");
+    let mut cfg = AgentConfig::default();
+    let md5 = cfsmx_protocol::compute_config_md5(&cfg);
+    cfg.spool_dir = Some("local state".into());
+    assert_eq!(cfsmx_protocol::compute_config_md5(&cfg), md5);
+    write_config(&config, &cfg)?;
+    assert_eq!(read_config(&config)?.spool_dir, cfg.spool_dir);
+    let local = InstancePaths::for_command("demo", Some(&config), None)?;
+    let manual = root.path().join("manual");
+    assert_eq!(local.spool_dir, root.path().join("local state"));
+    assert_eq!(
+        InstancePaths::for_command("demo", Some(&config), Some(&manual))?.spool_dir,
+        manual
+    );
+    let relative = std::path::Path::new("manual");
+    assert_eq!(
+        InstancePaths::for_command("demo", Some(&config), Some(relative))?.spool_dir,
+        std::env::current_dir()?.join(relative)
+    );
+    let mut spool = SpoolStore::open(SpoolConfig::with_defaults(&local.spool_dir))?;
+    for i in 0..2 {
+        spool.push(sample(instant() + TimeDelta::seconds(i)), instant())?;
+        spool.flush_at(instant())?;
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cfsmx-agent"));
+    cmd.args(["export", "--config"]).arg(&config);
+    let export = cmd.output()?;
+    assert!(export.status.success());
+    assert_eq!(String::from_utf8(export.stdout)?.lines().count(), 2);
+    let empty = cmd.arg("--spool-dir").arg(manual).output()?;
+    assert!(empty.status.success());
+    assert_eq!(empty.stdout.len(), 0);
+    #[cfg(windows)]
+    {
+        let default = InstancePaths::resolve("demo")?;
+        assert_eq!(default.spool_dir, default.config_dir.join("spool"));
+        assert_eq!(
+            default.clone().with_config_override(&default.config_file),
+            default
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn history_and_daily_cover_utc_date_edges() -> anyhow::Result<()> {
+    use cfsmx_spool::{build_daily_rollup_batches, build_history_batches};
+    let d = tempdir()?;
+    let now = instant() - TimeDelta::hours(3) - TimeDelta::milliseconds(1);
+    let today = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let mut cfg = SpoolConfig::with_defaults(d.path());
+    cfg.max_age_days = 370;
+    let mut spool = SpoolStore::open(cfg)?;
+    for age in [0, 7, 8, 365, 366, 367] {
+        spool.push(sample(today - TimeDelta::days(age)), now)?;
+    }
+    spool.flush_at(now)?;
+    let hist = build_history_batches(&spool, now, 0, 600, 24)?;
+    let daily = build_daily_rollup_batches(&spool, now, 0, 24)?;
+    assert_eq!(hist[0].len(), 2);
+    assert_eq!(daily[0].len(), 2);
+    assert_eq!(
+        hist[0][0].bucket_ts(),
+        (now - TimeDelta::days(8)).timestamp_millis() + 1
+    );
+    assert_eq!(
+        daily[0][0].bucket_ts(),
+        (now - TimeDelta::days(366)).timestamp_millis() + 1
+    );
+    let midnight = now + TimeDelta::milliseconds(1);
+    assert_eq!(
+        build_history_batches(&spool, midnight, 0, 600, 24)?[0].len(),
+        1
+    );
+    assert_eq!(
+        build_daily_rollup_batches(&spool, midnight, 0, 24)?[0].len(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn retry_failed_member_keeps_only_unwritten_dates() -> anyhow::Result<()> {
+    let d = tempdir()?;
+    let now = instant();
+    let mut store = SpoolStore::open(SpoolConfig::with_defaults(d.path()))?;
+    let blocked = d.path().join("2026-12-27.jsonl.gz");
+    fs::create_dir(&blocked)?;
+    store.push(sample(now - TimeDelta::days(1)), now)?;
+    store.push(sample(now), now)?;
+    assert!(store.flush_at(now).is_err());
+    assert_eq!(store.pending_len(), 1);
+    fs::remove_dir(&blocked)?;
+    store.flush_at(now)?;
+    assert_eq!(store.pending_len(), 0);
+    let shards = store.list_shards()?;
+    assert_eq!(shards.len(), 2);
+    for shard in shards {
+        assert_eq!(store.read_shard_resilient(&shard)?.len(), 1);
+    }
+    Ok(())
+}

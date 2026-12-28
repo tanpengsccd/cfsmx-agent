@@ -229,6 +229,12 @@ pub fn install_service(args: &InstallArgs) -> Result<()> {
         AgentConfig::default()
     };
     apply_cli_overrides(&mut cfg, &args.common)?;
+    if let Some(dir) = &args.common.spool_dir {
+        paths.set_cli_spool_dir(dir)?;
+        cfg.spool_dir = Some(paths.spool_dir.clone());
+    } else if let Some(dir) = &cfg.spool_dir {
+        paths.set_spool_dir(dir)?;
+    }
     if cfg.secret.trim().is_empty() || cfg.worker_url.trim().is_empty() {
         bail!("install requires -secret and -url (unless inherited from existing config or legacy cf-probe)");
     }
@@ -249,7 +255,7 @@ pub fn install_service(args: &InstallArgs) -> Result<()> {
         fs::rename(&tmp_bin, &paths.binary_file)?;
     }
 
-    fs::create_dir_all(&paths.spool_dir)?;
+    cfsmx_storage::create_dir(&paths.spool_dir)?;
     write_config(&paths.config_file, &cfg)?;
 
     let manager = detect_service_manager(&paths);

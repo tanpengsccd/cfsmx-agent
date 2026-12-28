@@ -180,18 +180,13 @@ pub struct BackfillRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct BackfillResponse {
     /// Whether the batch succeeded.
-    #[serde(default)]
     pub ok: bool,
     /// Number of newly inserted points.
-    #[serde(default)]
     pub accepted: usize,
     /// Number of already-present duplicate points skipped via idempotency key.
-    #[serde(default)]
     pub deduplicated: usize,
     /// Highest `bucket_ts` persisted so far.
-    #[serde(default)]
     pub highest_bucket_ts: Option<i64>,
     /// Optional server-requested cooldown before next backfill batch (seconds).
-    #[serde(default)]
     pub retry_after_sec: Option<u64>,
 }

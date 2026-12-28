@@ -1,20 +1,19 @@
 //! Low-priority, rate-limited background backfill scheduler for offline spooled metrics.
 
-use std::time::{Duration, Instant};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use cfsmx_protocol::{
     derive_backfill_url, AgentConfig, BackfillPoint, BackfillRequest, BackfillResponse,
     BackfillTier, AGENT_CONFIG_SCHEMA_HEADER, AGENT_CONFIG_SCHEMA_VERSION, AGENT_SECRET_HEADER,
     AGENT_VERSION_HEADER, BACKFILL_SCHEMA_VERSION,
 };
-use cfsmx_spool::{
-    build_daily_rollup_batches, build_history_batches, CursorStore, DiskSpaceProvider, SpoolStore,
-};
+use cfsmx_spool::{BackfillIndex, CursorStore, DiskSpaceProvider, SpoolStore};
 use chrono::{DateTime, Utc};
 use http::header::USER_AGENT;
 use rand::Rng;
-use reqwest::StatusCode;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::AGENT_VERSION;
 
@@ -59,7 +58,8 @@ pub struct BackfillScheduler {
     max_points_per_batch: usize,
     next_allowed_at: Option<Instant>,
     consecutive_failures: u32,
-    panel_unsupported_until: Option<Instant>,
+    destination: Option<u64>,
+    index: BackfillIndex,
 }
 
 impl Default for BackfillScheduler {
@@ -73,6 +73,7 @@ impl BackfillScheduler {
     #[must_use]
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -84,7 +85,8 @@ impl BackfillScheduler {
             max_points_per_batch: DEFAULT_BACKFILL_BATCH_POINTS,
             next_allowed_at: None,
             consecutive_failures: 0,
-            panel_unsupported_until: None,
+            destination: None,
+            index: BackfillIndex::default(),
         }
     }
 
@@ -99,9 +101,15 @@ impl BackfillScheduler {
         let mut s = Self::new();
         s.min_interval = min_interval;
         s.max_jitter_secs = max_jitter_secs;
-        s.bucket_seconds = bucket_seconds;
-        s.max_points_per_batch = max_points_per_batch.max(1);
+        s.bucket_seconds = bucket_seconds.clamp(300, 900);
+        s.max_points_per_batch = max_points_per_batch.clamp(1, 48);
         s
+    }
+
+    /// 本调度器累计解压次数，用于诊断空闲重复读取。
+    #[must_use]
+    pub const fn shard_reads(&self) -> u64 {
+        self.index.reads()
     }
 
     /// Attempts to upload at most ONE backfill batch if rate-limit and health gates allow.
@@ -117,27 +125,56 @@ impl BackfillScheduler {
         if cfg.server_id.trim().is_empty() || cfg.secret.trim().is_empty() {
             return BackfillStepOutcome::Deferred;
         }
-        let now_inst = Instant::now();
-        if let Some(until) = self.panel_unsupported_until {
-            if now_inst < until {
-                return BackfillStepOutcome::Deferred;
-            }
-            self.panel_unsupported_until = None;
+        // 退避只属于当前实例的目的地与鉴权配置，修复配置后可以立即探测。
+        let mut key = DefaultHasher::new();
+        (
+            &cfg.worker_url,
+            &cfg.backfill_url,
+            &cfg.server_id,
+            &cfg.secret,
+            &cfg.ua,
+            &store.config().dir,
+        )
+            .hash(&mut key);
+        let destination = key.finish();
+        if self.destination != Some(destination) {
+            self.destination = Some(destination);
+            self.next_allowed_at = None;
+            self.consecutive_failures = 0;
         }
-        if let Some(next_at) = self.next_allowed_at {
-            if now_inst < next_at {
-                return BackfillStepOutcome::Deferred;
-            }
-        }
-
-        let Ok(url) = derive_backfill_url(&cfg.worker_url, &cfg.backfill_url) else {
+        if self.next_allowed_at.is_some_and(|at| Instant::now() < at) {
             return BackfillStepOutcome::Deferred;
+        }
+        let mut index = std::mem::take(&mut self.index);
+        let reader = store.reader();
+        let current = cursor.current().clone();
+        let seconds = self.bucket_seconds;
+        let limit = self.max_points_per_batch;
+        let scan = tokio::task::spawn_blocking(move || {
+            let points = index.next_batch(&reader, now, &current, seconds, limit);
+            (index, points)
+        })
+        .await;
+        let Ok((index, result)) = scan else {
+            warn!("离线扫描任务异常，稍后重试");
+            return self.schedule_backoff(None);
         };
-
-        // Prioritize recent history tier first, then older daily rollups
-        let next_batch = self.pick_next_batch(store, cursor, now);
-        let Some((tier, bucket_seconds, points)) = next_batch else {
-            return BackfillStepOutcome::Idle;
+        self.index = index;
+        let points = match result {
+            Ok(points) => points,
+            Err(err) => {
+                warn!(error=%err,"离线分片读取失败，游标保持不变");
+                return self.schedule_backoff(None);
+            }
+        };
+        let (tier, bucket_seconds) = match points.first() {
+            Some(BackfillPoint::History(_)) => (BackfillTier::History, seconds),
+            Some(BackfillPoint::DailyRollup(_)) => (BackfillTier::DailyRollup, 86_400),
+            None => return BackfillStepOutcome::Idle,
+        };
+        let Ok(url) = derive_backfill_url(&cfg.worker_url, &cfg.backfill_url) else {
+            warn!("补传地址无效，等待修正配置");
+            return self.pause_permanent();
         };
 
         let highest_in_batch = points
@@ -171,59 +208,65 @@ impl BackfillScheduler {
         let resp = match resp {
             Ok(r) => r,
             Err(err) => {
-                debug!(error = %err, "backfill network error; backing off");
+                warn!(
+                    timeout = err.is_timeout(),
+                    connect = err.is_connect(),
+                    "补传网络请求失败，保留未确认批次"
+                );
                 return self.schedule_backoff(None);
             }
         };
-
         let status = resp.status();
-        if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
-            debug!(
-                status = status.as_u16(),
-                url = %url,
-                "panel does not support backfill endpoint yet; will re-probe later"
-            );
-            self.panel_unsupported_until =
-                Some(Instant::now() + Duration::from_secs(UNSUPPORTED_REPROBE_SECS));
+        let code = status.as_u16();
+        if matches!(code, 404 | 405) {
+            info!(status = code, "面板未提供补传端点或节点，六小时后重新探测");
+            self.pause_permanent();
             return BackfillStepOutcome::UnsupportedPanel;
         }
-
-        if status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::SERVICE_UNAVAILABLE
-            || status.is_server_error()
-        {
+        if status.is_client_error() && !matches!(code, 408 | 425 | 429) {
+            warn!(
+                status = code,
+                tier = tier.as_str(),
+                "面板拒绝补传，保留分片，配置修复或六小时后重新探测"
+            );
+            return self.pause_permanent();
+        }
+        if !status.is_success() {
             let retry_after = resp
                 .headers()
                 .get("Retry-After")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
-            warn!(
-                status = status.as_u16(),
-                "backfill throttled/unavailable; pausing"
-            );
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            warn!(status = code, "面板暂不可用，退避后重试补传");
             return self.schedule_backoff(retry_after);
         }
-
-        if !status.is_success() {
-            warn!(status = status.as_u16(), "backfill rejected; backing off");
+        let Some(body) = read_ack(resp).await else {
+            warn!(status = code, "补传响应缺失、过大或格式错误，游标保持不变");
+            return self.schedule_backoff(None);
+        };
+        if !body.ok
+            || body.accepted.checked_add(body.deduplicated) != Some(request.points.len())
+            || body.highest_bucket_ts != Some(highest_in_batch)
+        {
+            warn!(
+                status = code,
+                ok = body.ok,
+                accepted = body.accepted,
+                deduplicated = body.deduplicated,
+                expected = request.points.len(),
+                highest_matches = body.highest_bucket_ts == Some(highest_in_batch),
+                "补传回执不完整，保留整批重试"
+            );
             return self.schedule_backoff(None);
         }
-
-        let body: BackfillResponse = resp.json().await.unwrap_or(BackfillResponse {
-            ok: true,
-            accepted: request.points.len(),
-            deduplicated: 0,
-            highest_bucket_ts: Some(highest_in_batch),
-            retry_after_sec: None,
-        });
-
-        let advanced_ts = body.highest_bucket_ts.unwrap_or(highest_in_batch);
+        let advanced_ts = highest_in_batch;
         let cursor_res = match tier {
             BackfillTier::History => cursor.advance_history(advanced_ts),
             BackfillTier::DailyRollup => cursor.advance_daily_rollup(advanced_ts),
         };
         if let Err(err) = cursor_res {
-            warn!(error = %err, "failed to persist backfill cursor");
+            warn!(status=code,error = %err, "补传游标落盘失败，保留整批幂等重试");
+            return self.schedule_backoff(None);
         }
 
         self.consecutive_failures = 0;
@@ -232,13 +275,13 @@ impl BackfillScheduler {
         } else {
             0
         };
-        let cooldown = body
-            .retry_after_sec
-            .map_or(self.min_interval, Duration::from_secs)
-            + Duration::from_secs(jitter);
+        let cooldown = body.retry_after_sec.map_or(self.min_interval, |secs| {
+            Duration::from_secs(secs.min(MAX_BACKOFF_SECS)).max(self.min_interval)
+        }) + Duration::from_secs(jitter);
         self.next_allowed_at = Some(Instant::now() + cooldown);
 
         info!(
+            status = code,
             tier = tier.as_str(),
             accepted = body.accepted,
             deduplicated = body.deduplicated,
@@ -253,39 +296,11 @@ impl BackfillScheduler {
         }
     }
 
-    fn pick_next_batch<P: DiskSpaceProvider>(
-        &self,
-        store: &SpoolStore<P>,
-        cursor: &CursorStore,
-        now: DateTime<Utc>,
-    ) -> Option<(BackfillTier, u32, Vec<BackfillPoint>)> {
-        let cur = cursor.current();
-        if let Ok(mut hist_batches) = build_history_batches(
-            store,
-            now,
-            cur.last_history_bucket_ts,
-            self.bucket_seconds,
-            self.max_points_per_batch,
-        ) {
-            if !hist_batches.is_empty() {
-                return Some((
-                    BackfillTier::History,
-                    self.bucket_seconds,
-                    hist_batches.remove(0),
-                ));
-            }
+    fn pause_permanent(&mut self) -> BackfillStepOutcome {
+        self.next_allowed_at = Some(Instant::now() + Duration::from_secs(UNSUPPORTED_REPROBE_SECS));
+        BackfillStepOutcome::Backoff {
+            retry_after_secs: UNSUPPORTED_REPROBE_SECS,
         }
-        if let Ok(mut daily_batches) = build_daily_rollup_batches(
-            store,
-            now,
-            cur.last_daily_rollup_ts,
-            self.max_points_per_batch,
-        ) {
-            if !daily_batches.is_empty() {
-                return Some((BackfillTier::DailyRollup, 86_400, daily_batches.remove(0)));
-            }
-        }
-        None
     }
 
     fn schedule_backoff(&mut self, retry_after_hint: Option<u64>) -> BackfillStepOutcome {
@@ -297,4 +312,16 @@ impl BackfillScheduler {
             retry_after_secs: delay_secs,
         }
     }
+}
+
+// 避免不受信任的响应无限分配或把原文写入日志。
+async fn read_ack(mut response: reqwest::Response) -> Option<BackfillResponse> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len().saturating_add(chunk.len()) > 16 * 1024 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).ok()
 }

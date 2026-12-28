@@ -1,8 +1,6 @@
 //! Atomic monthly traffic ledger compatible with legacy `cf-probe` `traffic.dat`.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone};
@@ -57,27 +55,49 @@ pub struct TrafficLedger {
     path: PathBuf,
     state: TrafficState,
     dirty: bool,
+    // 启动时旧账暂不可读，保存首样本，恢复后只补算到首样本为止的差额。
+    pending_base: Option<Box<TrafficState>>,
 }
 
 impl TrafficLedger {
-    /// Opens or initializes a traffic ledger at `path`.
-    /// If `path` does not exist yet but a legacy `traffic.dat` exists alongside it, imports it automatically.
+    /// 优先读取主账本。只有主文件丢失或损坏时才使用上次同步的镜像。
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, TrafficError> {
         let path = path.into();
-        let state = if path.exists() {
-            let raw = fs::read_to_string(&path)?;
-            if raw.trim_start().starts_with('{') {
-                serde_json::from_str(&raw).unwrap_or_default()
-            } else {
-                parse_legacy_traffic_dat(&raw)
+        let backup = backup_path(&path);
+        let mut dirty = false;
+        let state = if let Some(primary) = load_snapshot(&path)? {
+            if let Err(err) = cfsmx_storage::protect(&backup) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(error = %err, "流量镜像权限检查失败，保留主账本");
+                }
             }
+            primary
+        } else if let Some(saved) = load_snapshot(&backup)? {
+            tracing::warn!("主账本不可用，已载入上次同步的流量镜像");
+            dirty = true;
+            saved
         } else {
             TrafficState::default()
         };
         Ok(Self {
             path,
             state,
-            dirty: false,
+            dirty,
+            pending_base: None,
+        })
+    }
+
+    /// 守护进程遇到暂时的读取故障时继续采样，读回旧账前禁止用新样本覆盖。
+    #[must_use]
+    pub fn open_for_collection(path: &Path) -> Self {
+        Self::open(path).unwrap_or_else(|err| {
+            tracing::warn!(error=%err, "无法读取月账本，暂计本次运行增量，落盘前重试读取");
+            Self {
+                path: path.to_path_buf(),
+                state: TrafficState::default(),
+                dirty: false,
+                pending_base: Some(Box::default()),
+            }
         })
     }
 
@@ -88,6 +108,7 @@ impl TrafficLedger {
             path: path.into(),
             state,
             dirty: true,
+            pending_base: None,
         }
     }
 
@@ -122,6 +143,9 @@ impl TrafficLedger {
             self.state.period_start = period_start;
             iface.clone_into(&mut self.state.interface);
             self.state.source_fp.clone_from(&current.fingerprint);
+            if let Some(first) = self.pending_base.as_deref_mut() {
+                first.clone_from(&self.state);
+            }
             self.dirty = true;
             return (self.state.rx_period, self.state.tx_period);
         }
@@ -199,6 +223,7 @@ impl TrafficLedger {
         }
         self.state.rx_prev = current.rx;
         self.state.tx_prev = current.tx;
+        self.pending_base = None; // 显式校正替代历史基线
         self.state.rx_period = (rx_gb * GIB_BYTES).round() as u64;
         self.state.tx_period = (tx_gb * GIB_BYTES).round() as u64;
         self.state.last_check = now.timestamp();
@@ -214,7 +239,40 @@ impl TrafficLedger {
         if !self.dirty {
             return Ok(());
         }
-        write_atomic_json(&self.path, &self.state)?;
+        if let Some(first) = &self.pending_base {
+            let saved = Self::open(&self.path)?.state;
+            if saved.last_check > 0
+                && (saved.interface.is_empty() || first.interface == saved.interface)
+                && first.period_start == self.state.period_start
+                && (first.period_start == 0
+                    || saved.last_check >= first.period_start
+                    || is_within_period_tz_tolerance(
+                        saved.period_start,
+                        first.period_start,
+                        saved.last_check,
+                    ))
+            {
+                let same_source = saved.source_fp.is_empty()
+                    || first.source_fp.is_empty()
+                    || first.source_fp == saved.source_fp;
+                self.state.rx_period = self.state.rx_period.saturating_add(saved.rx_period);
+                self.state.tx_period = self.state.tx_period.saturating_add(saved.tx_period);
+                if same_source {
+                    self.state.rx_period = self
+                        .state
+                        .rx_period
+                        .saturating_add(first.rx_prev.saturating_sub(saved.rx_prev));
+                    self.state.tx_period = self
+                        .state
+                        .tx_period
+                        .saturating_add(first.tx_prev.saturating_sub(saved.tx_prev));
+                }
+            }
+            self.pending_base = None;
+        }
+        let data = serde_json::to_vec_pretty(&self.state)?;
+        cfsmx_storage::replace(&self.path, &data)?;
+        cfsmx_storage::replace(&backup_path(&self.path), &data)?;
         self.dirty = false;
         Ok(())
     }
@@ -257,19 +315,36 @@ pub fn parse_legacy_traffic_dat(raw: &str) -> TrafficState {
     }
 }
 
-fn write_atomic_json(path: &Path, state: &TrafficState) -> Result<(), TrafficError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn backup_path(path: &Path) -> PathBuf {
+    let mut file = path.as_os_str().to_os_string();
+    file.push(".bak");
+    PathBuf::from(file)
+}
+
+fn load_snapshot(path: &Path) -> Result<Option<TrafficState>, TrafficError> {
+    let Some(raw) = cfsmx_storage::read(path)? else {
+        return Ok(None);
+    };
+    if let Ok(state) = serde_json::from_slice::<TrafficState>(&raw) {
+        return Ok(Some(state));
     }
-    let tmp_path = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(state)?;
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
+    if let Ok(text) = std::str::from_utf8(&raw) {
+        if ["RX_PERIOD", "TX_PERIOD", "RX_PREV", "TX_PREV", "LAST_CHECK"]
+            .iter()
+            .all(|field| {
+                text.lines().any(|line| {
+                    line.split_once('=').is_some_and(|(key, val)| {
+                        key.trim() == *field && val.trim().trim_matches('"').parse::<u64>().is_ok()
+                    })
+                })
+            })
+        {
+            return Ok(Some(parse_legacy_traffic_dat(text)));
+        }
     }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    cfsmx_storage::quarantine(path)?;
+    tracing::warn!("流量账本损坏，已隔离，若无有效镜像需核对并校正月流量");
+    Ok(None)
 }
 
 /// Returns true if `saved_period` and `current_period` differ only by a timezone offset

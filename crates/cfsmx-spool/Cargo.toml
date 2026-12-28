@@ -11,6 +11,7 @@ description = "Crash-safe gzipped offline metrics spool with three hard disk gua
 workspace = true
 
 [dependencies]
+cfsmx-storage.workspace = true
 cfsmx-protocol.workspace = true
 chrono.workspace = true
 flate2.workspace = true

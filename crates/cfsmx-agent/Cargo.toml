@@ -11,6 +11,7 @@ description = "Lightweight cross-platform Rust probe agent for CFSMX"
 workspace = true
 
 [dependencies]
+cfsmx-storage.workspace = true
 anyhow.workspace = true
 cfsmx-collect.workspace = true
 cfsmx-protocol.workspace = true
@@ -37,4 +38,5 @@ url.workspace = true
 windows-service = "0.7"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

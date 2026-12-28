@@ -164,5 +164,9 @@ For `tier: "daily_rollup"` (`> 7 days` up to `365 days`, `bucket_seconds: 86400`
     "retry_after_sec": 20
   }
   ```
-- **Unsupported Panel (`404` / `405`)**: Agent silently marks the panel as backfill-unsupported and re-probes every 6 hours.
-- **Throttled / Unavailable (`429` / `503` / `5xx`)**: Agent pauses backfill with exponential backoff (honoring `Retry-After` if provided) while live heartbeats remain unaffected.
+### 客户端确认与重试边界
+
+- 仅在 HTTP 2xx 且 JSON 明确返回 `ok: true`、非负整数 `accepted + deduplicated` 等于本批点数、`highest_bucket_ts` 等于本批最大桶时间时，才原子保存对应层游标。全量重复也可确认。空体、部分接受、计数溢出、最高桶不匹配和游标保存失败均保留整批幂等重试。
+- 404 和 405 兼容旧面板。其他持久 4xx 同样暂停六小时，变更目标或鉴权配置可立即重新探测。408、425、429、5xx、网络异常和无效回执走退避，优先使用秒数形式的 `Retry-After`，范围 10 至 1800 秒。
+- 按 UTC 日期分层。今天至 D−7 含首尾走 history，只发已关闭的桶。D−8 起走 daily_rollup。面板按桶起点校验连续 8 天和 366 天，等于下界仍合法。默认本地按日期保留 365 天。两层游标独立。
+- 仅在实时上报健康时启动新请求，分片扫描和补传在后台运行。缓存按日期、文件、大小、修改时间和粒度复用聚合点，每次选批重新计算当前开桶与 UTC 日界。追加、轮转和重启后重新读取所需分片。

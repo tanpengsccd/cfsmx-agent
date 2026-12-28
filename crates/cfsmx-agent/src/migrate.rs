@@ -81,7 +81,7 @@ pub fn discover_legacy_installations(search_roots: &[PathBuf]) -> Vec<LegacyInst
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -136,8 +136,15 @@ fn load_legacy_traffic(dir: &Path, service_name: &str) -> (Option<PathBuf>, Opti
         if let Ok(raw) = fs::read_to_string(&candidate) {
             let state = if raw.trim_start().starts_with('{') {
                 serde_json::from_str::<TrafficState>(&raw).ok()
-            } else {
+            } else if raw.lines().any(|line| {
+                line.split_once('=').is_some_and(|(key, value)| {
+                    matches!(key.trim(), "RX_PERIOD" | "TX_PERIOD")
+                        && value.trim().trim_matches('"').parse::<u64>().is_ok()
+                })
+            }) {
                 Some(parse_legacy_traffic_dat(&raw))
+            } else {
+                None
             };
             if let Some(st) = state {
                 return (Some(candidate), Some(st));
@@ -220,6 +227,15 @@ pub fn migrate_matching_legacy(
 
     let mut legacy_stopped = false;
     if !dry_run {
+        anyhow::ensure!(
+            !legacy.config.worker_url.trim().is_empty()
+                && fs::symlink_metadata(&legacy.config_dir)?.is_dir(),
+            "迁移来源无效"
+        );
+        cfsmx_storage::protect(&legacy.config_file)?;
+        if let Some(path) = &legacy.traffic_file {
+            cfsmx_storage::protect(path)?;
+        }
         let mut migrated_cfg = legacy.config.clone();
         "none".clone_into(&mut migrated_cfg.config_md5);
         write_config(&target_paths.config_file, &migrated_cfg).with_context(|| {
