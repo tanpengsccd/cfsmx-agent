@@ -49,6 +49,15 @@ pub struct TrafficState {
 }
 
 impl TrafficState {
+    fn has_period_bytes(&self) -> bool {
+        self.rx_period != 0 || self.tx_period != 0
+    }
+
+    fn add_period(&mut self, rx: u64, tx: u64) {
+        self.rx_period = self.rx_period.saturating_add(rx);
+        self.tx_period = self.tx_period.saturating_add(tx);
+    }
+
     fn counter_delta(&self, rx: u64, tx: u64) -> (u64, u64) {
         if rx < self.rx_prev || tx < self.tx_prev {
             tracing::warn!("网卡计数器回绕或重置，无法还原中断期间未持久化的流量，请核对月累计");
@@ -115,12 +124,46 @@ struct Snapshot {
     unresolved: Option<Box<TrafficState>>,
 }
 
-// 暂不可读期间只保存首样本和因暂定月界而移出的增量，内存不随故障时长增长。
+// 只有首个重置日连续生效期间的滚转可能被磁盘上更晚的本地账期抵消。
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PendingPhase {
+    #[default]
+    Original,
+    // 改日时只比较新月界和上次采样时间，此后是否滚转已与磁盘账期无关。
+    Reconfigured,
+    // 改日后发生滚转或换了网卡过滤条件，首样本不再影响本期累计。
+    Cleared,
+}
+
+// 故障期间按当次配置正常累加，只保留恢复首样本及判断其影响所需的定长摘要。
 #[derive(Debug, Default)]
 struct PendingRead {
     first: TrafficState,
     cycle: Option<Cycle>,
+    phase: PendingPhase,
+    last_roll: Option<NaiveDate>,
     before_reset: (u64, u64),
+    // 从不重置切回按月时，旧账未读回前不能断定前一份累计是否为空。
+    unresolved: Option<Box<TrafficState>>,
+}
+
+impl PendingRead {
+    fn observe(&mut self, current: Option<Cycle>, rolled: bool, state: &TrafficState) {
+        if self.phase == PendingPhase::Original
+            && self.cycle.map(|c| c.reset_day) != current.map(|c| c.reset_day)
+        {
+            self.phase = PendingPhase::Reconfigured;
+        }
+        if rolled {
+            if self.phase == PendingPhase::Original {
+                self.last_roll = current.map(|c| c.date);
+                self.before_reset.0 = self.before_reset.0.saturating_add(state.rx_period);
+                self.before_reset.1 = self.before_reset.1.saturating_add(state.tx_period);
+            } else {
+                self.phase = PendingPhase::Cleared;
+            }
+        }
+    }
 }
 
 /// Monthly traffic ledger with atomic durability (`.tmp` + `sync_all` + `rename`).
@@ -129,7 +172,7 @@ pub struct TrafficLedger {
     path: PathBuf,
     state: TrafficState,
     dirty: bool,
-    // 启动时旧账暂不可读，保存首样本，恢复后只补算到首样本为止的差额。
+    // 旧账暂不可读时禁止覆盖主镜。
     pending_base: Option<Box<PendingRead>>,
     cycle: Option<Cycle>,
     unresolved: Option<Box<TrafficState>>,
@@ -206,8 +249,16 @@ impl TrafficLedger {
             return false;
         };
         let Some(old) = cycle.or_else(|| Cycle::infer(previous, current.reset_day)) else {
-            if previous.rx_period != 0 || previous.tx_period != 0 {
+            if previous.has_period_bytes() {
                 tracing::warn!("无法还原旧账期，保留累计值和 unresolved 快照，请核对后校正");
+            }
+            if let Some(base) = self
+                .pending_base
+                .as_deref_mut()
+                .filter(|base| previous.last_check != 0 && base.phase != PendingPhase::Cleared)
+            {
+                base.unresolved = Some(Box::new(previous.clone()));
+            } else if previous.has_period_bytes() {
                 self.unresolved = Some(Box::new(previous.clone()));
             }
             return false;
@@ -234,37 +285,47 @@ impl TrafficLedger {
         iface: &str,
         now: &DateTime<Tz>,
     ) -> (u64, u64) {
-        let now_ts = now.timestamp();
+        self.update_in_cycle(current, iface, now.timestamp(), Cycle::at(now, reset_day))
+    }
+
+    fn update_in_cycle(
+        &mut self,
+        current: &NetBytes,
+        iface: &str,
+        now_ts: i64,
+        (cycle, start): (Option<Cycle>, i64),
+    ) -> (u64, u64) {
         if self.state.interface != iface && !self.state.interface.is_empty() {
             self.state = TrafficState::default();
             self.cycle = None;
+            if let Some(base) = self.pending_base.as_deref_mut() {
+                base.phase = PendingPhase::Cleared;
+            }
         }
         let previous_cycle = self.cycle;
-        let (cycle, start) = Cycle::at(now, reset_day);
         let previous = (cycle != previous_cycle && cycle.is_some()).then(|| self.state.clone());
         self.cycle = cycle;
         self.state.period_start = start;
         let rolled = previous.is_some_and(|state| self.reconcile(&state, previous_cycle));
-        if rolled {
-            if let Some(base) = self.pending_base.as_deref_mut() {
-                let (rx, tx) = &mut base.before_reset;
-                *rx = rx.saturating_add(self.state.rx_period);
-                *tx = tx.saturating_add(self.state.tx_period);
-            }
-        }
         if self.state.last_check == 0 {
             self.state.rx_prev = current.rx;
             self.state.tx_prev = current.tx;
             self.state.last_check = now_ts;
             iface.clone_into(&mut self.state.interface);
             self.state.source_fp.clone_from(&current.fingerprint);
-            if let Some(base) = self.pending_base.as_deref_mut() {
+            if let Some(base) = self
+                .pending_base
+                .as_deref_mut()
+                .filter(|base| base.phase == PendingPhase::Original)
+            {
                 base.first.clone_from(&self.state);
                 base.cycle = self.cycle;
-                base.before_reset = (0, 0);
             }
             self.dirty = true;
             return (self.state.rx_period, self.state.tx_period);
+        }
+        if let Some(base) = self.pending_base.as_deref_mut() {
+            base.observe(self.cycle, rolled, &self.state);
         }
 
         if !current.fingerprint.is_empty()
@@ -290,8 +351,7 @@ impl TrafficLedger {
             self.state.rx_period = rx_delta;
             self.state.tx_period = tx_delta;
         } else {
-            self.state.rx_period = self.state.rx_period.saturating_add(rx_delta);
-            self.state.tx_period = self.state.tx_period.saturating_add(tx_delta);
+            self.state.add_period(rx_delta, tx_delta);
         }
 
         self.state.rx_prev = current.rx;
@@ -332,36 +392,47 @@ impl TrafficLedger {
         self.flush()
     }
 
-    fn merge_after_read(&mut self, loaded: Self, base: PendingRead) {
-        let saved = loaded.state;
-        self.unresolved = loaded.unresolved;
+    fn merge_after_read(&mut self, mut loaded: Self, base: PendingRead) {
+        // 用首样本当时的实际月界重放一次，复用正常启动的旧账推断、网卡和计数器规则。
         let first = base.first;
-        if (saved.last_check == 0 && saved.rx_period == 0 && saved.tx_period == 0)
-            || (!saved.interface.is_empty() && first.interface != saved.interface)
-        {
-            return;
+        loaded.update_in_cycle(
+            &NetBytes {
+                rx: first.rx_prev,
+                tx: first.tx_prev,
+                fingerprint: first.source_fp,
+            },
+            &first.interface,
+            first.last_check,
+            (base.cycle, first.period_start),
+        );
+        // 同一重置日下账期单调前进。若已追过磁盘账期，最后一次真实月界会清掉此前全部增量。
+        let date = loaded.cycle.map(|c| c.date);
+        let (rx, tx) = if base.last_roll > date {
+            (0, 0)
+        } else {
+            (
+                loaded.state.rx_period.saturating_add(base.before_reset.0),
+                loaded.state.tx_period.saturating_add(base.before_reset.1),
+            )
+        };
+        if base.phase != PendingPhase::Cleared {
+            self.state.add_period(rx, tx);
         }
-        let same_period = !self.reconcile(&saved, loaded.cycle);
-        if base.cycle != self.cycle {
-            // 首样本所在时区尚未到月界，但磁盘可能已经进入同一新账期。
-            // 只有这种回拨才恢复暂定月界前的增量。正常跨月只保留跨界后的增量。
-            if !same_period {
-                return;
+        if base.phase == PendingPhase::Original && date > self.cycle.map(|c| c.date) {
+            self.cycle = loaded.cycle;
+            self.state.period_start = loaded.state.period_start;
+        }
+        if let Some(mut previous) = base.unresolved {
+            if !previous.has_period_bytes() && (rx != 0 || tx != 0) {
+                tracing::warn!("恢复旧账后发现无法还原的账期，保留 unresolved 快照，请核对后校正");
             }
-            self.state.rx_period = self.state.rx_period.saturating_add(base.before_reset.0);
-            self.state.tx_period = self.state.tx_period.saturating_add(base.before_reset.1);
+            previous.add_period(rx, tx);
+            if previous.has_period_bytes() {
+                loaded.unresolved = Some(previous);
+            }
         }
-        if same_period {
-            self.state.rx_period = self.state.rx_period.saturating_add(saved.rx_period);
-            self.state.tx_period = self.state.tx_period.saturating_add(saved.tx_period);
-        }
-        let same_source = saved.source_fp.is_empty()
-            || first.source_fp.is_empty()
-            || first.source_fp == saved.source_fp;
-        if same_source && saved.last_check > 0 {
-            let (rx, tx) = saved.counter_delta(first.rx_prev, first.tx_prev);
-            self.state.rx_period = self.state.rx_period.saturating_add(rx);
-            self.state.tx_period = self.state.tx_period.saturating_add(tx);
+        if self.unresolved.is_none() {
+            self.unresolved = loaded.unresolved;
         }
     }
 
@@ -759,6 +830,58 @@ mod tests {
                 "首样本相对月界 {offset}s，网卡 {source}"
             );
             assert_eq!(TrafficLedger::open(&path)?.state(), normal.state());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_legacy_mirror_matches_every_prefix_across_multiple_resets(
+    ) -> Result<(), TrafficError> {
+        let east = FixedOffset::east_opt(14 * 3600).unwrap();
+        let west = FixedOffset::west_opt(12 * 3600).unwrap();
+        let tick = east.with_ymd_and_hms(2027, 3, 1, 0, 0, 0).unwrap();
+        for day in [29, 30, 31] {
+            let dir = tempdir()?;
+            let path = dir.path().join("traffic.json");
+            let mut seed = TrafficLedger::open(&path)?;
+            seed.update_at(&meter(10), day, "a", &tick);
+            seed.update_at(&meter(110), day, "a", &(tick + Duration::minutes(1)));
+            let legacy = serde_json::to_vec(seed.state())?;
+            // 日期线回拨后追平短月月界，改日、关闭再恢复月结、复位计数器，随后跨多个月并切回原网卡。
+            let samples = [
+                (1, day, 120, "a"),
+                (2, day, 130, "a"),
+                (26, day, 140, "a"),
+                (27, 1, 150, "a"),
+                (28, 0, 2, "a"),
+                (29, day, 9, "a"),
+                (32 * 24, day, 19, "a"),
+                (65 * 24, day, 40, "a"),
+                (66 * 24, 1, 55, "a"),
+                (67 * 24, 1, 70, "b"),
+                (68 * 24, day, 90, "a"),
+                (69 * 24, day, 95, "a"),
+            ];
+            for end in 1..=samples.len() {
+                let mut normal = TrafficLedger::from_state(&path, seed.state().clone());
+                std::fs::create_dir(&path)?;
+                std::fs::write(backup_path(&path), &legacy)?;
+                let mut delayed = TrafficLedger::open_for_collection(&path);
+                for &(hours, reset, rx, iface) in &samples[..end] {
+                    let now = (tick + Duration::hours(hours)).with_timezone(&west);
+                    normal.update_at(&meter(rx), reset, iface, &now);
+                    delayed.update_at(&meter(rx), reset, iface, &now);
+                    assert!(delayed.flush().is_err());
+                }
+                std::fs::remove_dir(&path)?;
+                delayed.flush()?;
+                let saved = TrafficLedger::open(&path)?;
+                assert_eq!(saved.state, normal.state, "重置日 {day}，前 {end} 次");
+                assert_eq!(saved.cycle, normal.cycle);
+                assert_eq!(saved.unresolved, normal.unresolved);
+                assert_eq!(std::fs::read(&path)?, std::fs::read(backup_path(&path))?);
+                std::fs::remove_file(&path)?;
+            }
         }
         Ok(())
     }

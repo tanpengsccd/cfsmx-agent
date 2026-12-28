@@ -1242,6 +1242,104 @@ fn expired_and_immediately_evicted_samples_are_not_reported_as_durable() -> anyh
 }
 
 #[test]
+fn delayed_ledger_uses_each_applied_reset_day_and_timezone() -> anyhow::Result<()> {
+    use cfsmx_agent::config_store::apply_dynamic_patch;
+    use cfsmx_protocol::{
+        compute_config_md5, parse_remote_config_form, serialize_agent_config, ConnectionMode,
+    };
+    use chrono::FixedOffset;
+
+    let midnight = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let at = |seconds, zone: i32| {
+        (midnight + TimeDelta::seconds(seconds))
+            .with_timezone(&FixedOffset::east_opt(zone * 3600).unwrap())
+    };
+    let meter = |rx| NetBytes {
+        rx,
+        tx: rx * 2,
+        fingerprint: "demo".into(),
+    };
+    // 已落盘、首样本、次样本各自的重置日和时区，后两次相对 UTC 月界的秒数。
+    for (case, [seed, first, second], [z0, z1, z2], [t1, t2], expected) in [
+        ("A", [1, 1, 15], [0; 3], [0, 60], 50),
+        ("B", [15, 15, 1], [0; 3], [0, 60], 150),
+        ("C", [1, 31, 31], [14, 14, -12], [0, 27 * 3600], 150),
+        ("D", [1; 3], [14, 14, -12], [0, 27 * 3600], 150),
+        ("E", [1; 3], [0; 3], [0, 60], 50),
+        ("F", [15; 3], [0; 3], [0, 60], 150),
+        ("G", [15, 15, 1], [0; 3], [1, 61], 150),
+        ("H", [1, 1, 15], [0; 3], [1, 61], 50),
+        ("I", [15, 15, 1], [0; 3], [-1, 1], 40),
+        ("J", [1; 3], [0; 3], [-1, 1], 40),
+        ("K", [1; 3], [14, -12, -12], [0, 27 * 3600], 150),
+        ("L", [1, 1, 15], [0; 3], [60, 120], 50),
+        ("M", [15, 15, 1], [0; 3], [60, 120], 150),
+    ] {
+        let dir = tempdir()?;
+        let path = dir.path().join("traffic.json");
+        let control = dir.path().join("control.json");
+        let mut normal = TrafficLedger::open(&control)?;
+        normal.update_at(&meter(1000), seed, "demo", &at(-180, z0));
+        normal.update_at(&meter(1100), seed, "demo", &at(-120, z0));
+        normal.flush()?;
+        let mirror = path.with_extension("json.bak");
+        fs::copy(&control, &mirror)?;
+        // 用目录模拟主账读失败，即使以管理员身份运行也会触发。
+        fs::create_dir(&path)?;
+        let mut delayed = TrafficLedger::open_for_collection(&path);
+        let mut cfg = AgentConfig::default();
+        for (day, time, count, provisional) in [
+            (first, at(t1, z1), 1110, (0, 0)),
+            (second, at(t2, z2), 1150, (40, 80)),
+        ] {
+            let panel = AgentConfig {
+                reset_day: day,
+                interface: "demo".into(),
+                report_interval: 60,
+                connection_mode: ConnectionMode::Http,
+                ..AgentConfig::default()
+            };
+            let body = serialize_agent_config(&panel);
+            let patch = parse_remote_config_form(&body, Some(&compute_config_md5(&panel)))?;
+            apply_dynamic_patch(&mut cfg, &patch);
+            assert_eq!(cfg.reset_day, day);
+            assert_eq!(cfg.interface, "demo");
+            normal.update_at(&meter(count), cfg.reset_day, &cfg.interface, &time);
+            assert_eq!(
+                delayed.update_at(&meter(count), cfg.reset_day, &cfg.interface, &time),
+                provisional,
+                "{case} 故障期暂计"
+            );
+            assert!(delayed.flush().is_err());
+            assert_eq!(fs::read(&mirror)?, fs::read(&control)?);
+        }
+        fs::remove_dir(&path)?;
+        fs::copy(&mirror, &path)?;
+        delayed.flush()?;
+        delayed.flush()?;
+        normal.flush()?;
+        assert_eq!(normal.state().rx_period, expected, "{case} 对照");
+        assert_eq!(delayed.state(), normal.state(), "{case} 恢复");
+        assert_eq!(fs::read(&path)?, fs::read(&control)?, "{case} 主账");
+        assert_eq!(fs::read(&path)?, fs::read(&mirror)?, "{case} 镜像");
+        let mut restarted = TrafficLedger::open(&path)?;
+        for ledger in [&mut normal, &mut delayed, &mut restarted] {
+            assert_eq!(
+                ledger.update_at(
+                    &meter(1160),
+                    cfg.reset_day,
+                    &cfg.interface,
+                    &at(t2 + 60, z2)
+                ),
+                (expected + 10, (expected + 10) * 2),
+                "{case} 下一次上报"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn volatile_retry_bound_and_counter_reset_are_explicit() -> anyhow::Result<()> {
     let root = tempdir()?;
     let now = instant();
