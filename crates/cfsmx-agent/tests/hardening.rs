@@ -1454,3 +1454,154 @@ async fn legacy_export_keeps_damaged_original_unassigned() -> anyhow::Result<()>
     assert_eq!(fs::read(&path)?, original);
     Ok(())
 }
+
+#[tokio::test]
+async fn clock_rollback_retries_only_unconfirmed_closed_buckets() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let (listener, cfg) = panel().await?;
+    let high = instant();
+    let old = high - TimeDelta::hours(26);
+    let same_day = high - TimeDelta::minutes(10);
+    let later = high + TimeDelta::minutes(10);
+    let close = later + TimeDelta::minutes(10);
+    let mut spool = offline(root.path(), &cfg)?;
+    let path = spool.config().dir.join("cursor.json");
+    let mut cursor = CursorStore::open(&spool.config().dir)?;
+    let mut sender = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 2);
+    spool.write_batch_at([marked(high, 11.0)], high)?;
+    let serve = async {
+        let (stream, req) = receive(&listener).await?;
+        check_point(&req, &cfg.server_id, 11.0, high)?;
+        reply(stream, 200, &ack(1, 0, high.timestamp_millis())).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (out, result) = tokio::join!(sender.tick(&cfg, &spool, &mut cursor, later), serve);
+    result?;
+    assert!(matches!(
+        out,
+        BackfillStepOutcome::Uploaded { accepted: 1, .. }
+    ));
+    let saved = fs::read(&path)?;
+    spool.write_batch_at([marked(old, 77.0)], old)?;
+    assert_eq!(
+        sender.tick(&cfg, &spool, &mut cursor, old).await,
+        BackfillStepOutcome::Idle
+    );
+    spool.write_batch_at([marked(same_day, 55.0)], same_day)?;
+    spool.write_batch_at([marked(later, 33.0)], later)?;
+    // 两个旧桶都在水位之下。部分回执、连接丢失、落盘失败均须整批重试。
+    for attempt in 0..4 {
+        let mut restarted = CursorStore::open(&spool.config().dir)?;
+        let mut retry = BackfillScheduler::with_cadence(Duration::ZERO, 0, 600, 2);
+        let serve = async {
+            let (stream, req) = receive(&listener).await?;
+            assert_eq!(req.points.len(), 2);
+            assert_eq!(req.points[0].bucket_ts(), old.timestamp_millis());
+            assert_eq!(req.points[1].bucket_ts(), same_day.timestamp_millis());
+            if attempt == 2 {
+                fs::rename(&path, path.with_extension("saved"))?;
+                fs::create_dir(&path)?;
+            }
+            if attempt != 1 {
+                let count = if attempt == 0 { 1 } else { 2 };
+                reply(stream, 200, &ack(0, count, same_day.timestamp_millis())).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (out, result) = tokio::join!(retry.tick(&cfg, &spool, &mut restarted, close), serve);
+        result?;
+        if attempt == 2 {
+            fs::remove_dir(&path)?;
+            fs::rename(path.with_extension("saved"), &path)?;
+        }
+        if attempt < 3 {
+            assert!(matches!(out, BackfillStepOutcome::Backoff { .. }));
+            assert_eq!(fs::read(&path)?, saved);
+            assert_eq!(restarted.current(), cursor.current());
+        } else {
+            assert!(matches!(
+                out,
+                BackfillStepOutcome::Uploaded {
+                    accepted: 0,
+                    deduplicated: 2,
+                    ..
+                }
+            ));
+            assert_ne!(fs::read(&path)?, saved);
+        }
+        assert_eq!(
+            restarted.current().last_history_bucket_ts,
+            high.timestamp_millis()
+        );
+    }
+    let mut cursor = CursorStore::open(&spool.config().dir)?;
+    let serve = async {
+        let (stream, req) = receive(&listener).await?;
+        check_point(&req, &cfg.server_id, 33.0, later)?;
+        reply(stream, 200, &ack(1, 0, later.timestamp_millis())).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (out, result) = tokio::join!(sender.tick(&cfg, &spool, &mut cursor, close), serve);
+    result?;
+    assert!(matches!(
+        out,
+        BackfillStepOutcome::Uploaded { accepted: 1, .. }
+    ));
+    let mut cursor = CursorStore::open(&spool.config().dir)?;
+    let reads = sender.shard_reads();
+    for _ in 0..12 {
+        assert_eq!(
+            sender.tick(&cfg, &spool, &mut cursor, close).await,
+            BackfillStepOutcome::Idle
+        );
+    }
+    assert_eq!(sender.shard_reads(), reads);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_daily_watermark_does_not_confirm_missing_utc_days() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let (listener, cfg) = panel().await?;
+    let now = instant();
+    let high = now - TimeDelta::days(9) - TimeDelta::hours(3);
+    let earlier = high - TimeDelta::days(1);
+    let later = high + TimeDelta::days(1);
+    let mut spool = offline(root.path(), &cfg)?;
+    spool.write_batch_at([marked(high, 11.0)], high)?;
+    let path = spool.config().dir.join("cursor.json");
+    let legacy = serde_json::json!({"last_daily_rollup_ts":high.timestamp_millis(),"last_history_bucket_ts":0});
+    fs::write(&path, serde_json::to_vec(&legacy)?)?;
+    spool.write_batch_at([marked(earlier, 77.0)], earlier)?;
+    spool.write_batch_at([marked(later, 33.0)], later)?;
+    let mut cursor = CursorStore::open(&spool.config().dir)?;
+    let serve = async {
+        let (stream, req) = receive(&listener).await?;
+        assert_eq!(req.tier, BackfillTier::DailyRollup);
+        assert_eq!(req.points.len(), 2);
+        assert_eq!(req.points[0].bucket_ts(), earlier.timestamp_millis());
+        assert_eq!(req.points[1].bucket_ts(), later.timestamp_millis());
+        reply(stream, 200, &ack(2, 0, later.timestamp_millis())).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let mut sender = BackfillScheduler::new();
+    let (out, result) = tokio::join!(sender.tick(&cfg, &spool, &mut cursor, now), serve);
+    result?;
+    assert!(matches!(
+        out,
+        BackfillStepOutcome::Uploaded { accepted: 2, .. }
+    ));
+    let mut fresh = BackfillScheduler::new();
+    let mut disk = CursorStore::open(&spool.config().dir)?;
+    assert_eq!(
+        disk.current().last_daily_rollup_ts,
+        later.timestamp_millis()
+    );
+    assert_eq!(disk.current().last_history_bucket_ts, 0);
+    assert_eq!(
+        fresh.tick(&cfg, &spool, &mut disk, now).await,
+        BackfillStepOutcome::Idle
+    );
+    assert_eq!(fresh.shard_reads(), 0);
+    Ok(())
+}

@@ -35,7 +35,7 @@ pub enum BackfillStepOutcome {
     Idle,
     /// Skipped because cooldown/backoff/unsupported timer has not elapsed.
     Deferred,
-    /// Batch accepted and cursor advanced.
+    /// 整批回执已落盘。补齐旧桶时高水位可以保持不变。
     Uploaded {
         tier: BackfillTier,
         accepted: usize,
@@ -154,7 +154,7 @@ impl BackfillScheduler {
         }
         let mut index = std::mem::take(&mut self.index);
         let reader = store.reader();
-        let current = cursor.current().clone();
+        let current = cursor.snapshot();
         let seconds = self.bucket_seconds;
         let limit = self.max_points_per_batch;
         let scan = tokio::task::spawn_blocking(move || {
@@ -266,12 +266,7 @@ impl BackfillScheduler {
             );
             return self.schedule_backoff(None);
         }
-        let advanced_ts = highest_in_batch;
-        let cursor_res = match tier {
-            BackfillTier::History => cursor.advance_history(advanced_ts),
-            BackfillTier::DailyRollup => cursor.advance_daily_rollup(advanced_ts),
-        };
-        if let Err(err) = cursor_res {
+        if let Err(err) = cursor.acknowledge(&request.points, now) {
             warn!(status=code,error = %err, "补传游标落盘失败，保留整批幂等重试");
             return self.schedule_backoff(None);
         }
@@ -292,14 +287,14 @@ impl BackfillScheduler {
             tier = tier.as_str(),
             accepted = body.accepted,
             deduplicated = body.deduplicated,
-            highest_ts = advanced_ts,
+            highest_ts = highest_in_batch,
             "backfill batch uploaded"
         );
         BackfillStepOutcome::Uploaded {
             tier,
             accepted: body.accepted,
             deduplicated: body.deduplicated,
-            highest_ts: advanced_ts,
+            highest_ts: highest_in_batch,
         }
     }
 

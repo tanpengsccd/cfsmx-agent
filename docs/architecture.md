@@ -50,6 +50,8 @@
 2. **Max Footprint (`max_bytes = 500 MiB`)**: Oldest daily shards are evicted FIFO until total spool size `<= 500 MiB`.
 3. **Host Disk Protection (`min_free_disk_percent = 5.0%`)**: Before writing, free disk percentage on the spool filesystem is checked. If `< 5.0%`, existing shards are evicted FIFO; if free space STILL remains `< 5.0%`, new writes pause (`WriteOutcome::PausedLowDisk`) with a warning log so the agent never fills the host disk.
 
+- 补传按原始 UTC 时间聚合，只发送已闭合的桶。当前 UTC 日期及之前 7 日按历史桶确认，更早日期按日汇总单独确认。回拨或晚写产生的缺口可以低于高水位。整批回执校验通过后，探针将本批确认键和两个单调高水位一起原子保存。升级时旧游标仅能证明每层最高键，其余有效键首次按批核对，已存在的记录计为去重。
+- 面板不会用补传覆盖已有历史桶或同日汇总。已确认键内又有追加时，保留期内可用 `export` 核对原始样本。超出历史窗口后仅补尚未确认的日汇总。需要更正既有记录时，应先核对面板归档和本地导出，避免改时间或删除游标重传。
 - 截断分片若仍能解码完整记录，探针先将损坏原件同步到本分区的 `corrupt` 目录，再原子重建活动分片，最后按正常批次补传。原件按内容去重，无法解码的记录不能恢复。导出只读取可用记录。隔离原件不计入活动分片配额，需另留空间并定期备份核对。
 - 修复空间不足、隔离或替换失败时，保留原件并退避重试。删除失败会停止本次回收并报错。过期或写入后立即淘汰的批次返回 `WriteOutcome::Evicted`，分别报告留存与丢弃数。
 

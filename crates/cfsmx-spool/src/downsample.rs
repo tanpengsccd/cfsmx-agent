@@ -8,6 +8,7 @@ use cfsmx_protocol::{
 };
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
+use crate::cursor::{DAILY_WINDOW_DAYS, DAY_MS};
 use crate::store::{DiskSpaceProvider, ShardInfo, SpoolError, SpoolStore};
 use crate::BackfillCursor;
 
@@ -81,13 +82,21 @@ impl BackfillIndex {
         limit: usize,
     ) -> Result<Vec<BackfillPoint>, SpoolError> {
         let shards = store.list_shards()?;
-        self.days
-            .retain(|date, _| shards.binary_search_by_key(date, |s| s.date).is_ok());
+        // 回拨遍历多个日期时，只为当前历史窗口保留细桶，已确认的日汇总无需占用缓存。
+        let cutoff = (now - Duration::days(RECENT_HISTORY_WINDOW_DAYS)).date_naive();
+        self.days.retain(|date, cached| {
+            let needed = if cached.width_ms == DAY_MS {
+                !cursor.has_daily(date_start_ms(*date))
+            } else {
+                (cutoff..=now.date_naive()).contains(date)
+            };
+            needed && shards.binary_search_by_key(date, |s| s.date).is_ok()
+        });
         let points = self.select(
             store,
             &shards,
             now,
-            cursor.last_history_bucket_ts,
+            |ts| cursor.has_history(ts),
             bucket_seconds.clamp(300, 900),
             limit,
         )?;
@@ -98,7 +107,7 @@ impl BackfillIndex {
             store,
             &shards,
             now,
-            cursor.last_daily_rollup_ts,
+            |ts| cursor.has_daily(ts),
             86_400,
             limit,
         )
@@ -109,7 +118,7 @@ impl BackfillIndex {
         store: &SpoolStore<P>,
         shards: &[ShardInfo],
         now: DateTime<Utc>,
-        after: i64,
+        confirmed: impl Fn(i64) -> bool,
         seconds: u32,
         limit: usize,
     ) -> Result<Vec<BackfillPoint>, SpoolError> {
@@ -124,10 +133,11 @@ impl BackfillIndex {
                 continue;
             }
             let start = date_start_ms(shard.date);
-            if daily && (start <= after || start < (now - Duration::days(366)).timestamp_millis()) {
-                continue;
-            }
-            if !daily && start + 86_400_000 <= after {
+            if daily
+                && (start <= 0
+                    || confirmed(start)
+                    || start < (now - Duration::days(DAILY_WINDOW_DAYS)).timestamp_millis())
+            {
                 continue;
             }
             if !self
@@ -137,9 +147,8 @@ impl BackfillIndex {
             {
                 self.reads += 1;
                 let mut samples = store.read_shard_resilient(shard)?;
-                samples.retain(|s| {
-                    s.timestamp > 0 && (start..start + 86_400_000).contains(&s.timestamp)
-                });
+                samples
+                    .retain(|s| s.timestamp > 0 && (start..start + DAY_MS).contains(&s.timestamp));
                 samples.sort_by_key(|s| s.timestamp);
                 let points = if samples.is_empty() {
                     Vec::new()
@@ -168,11 +177,11 @@ impl BackfillIndex {
                 );
             }
             let points = &self.days[&shard.date].points;
-            let begin = points.partition_point(|point| point.bucket_ts() <= after);
             batch.extend(
-                points[begin..]
+                points
                     .iter()
                     .take_while(|p| p.bucket_ts() < open)
+                    .filter(|p| daily || (p.bucket_ts() > 0 && !confirmed(p.bucket_ts())))
                     .take(limit - batch.len())
                     .cloned(),
             );
@@ -192,11 +201,13 @@ pub fn build_history_batches<P: DiskSpaceProvider>(
     bucket_seconds: u32,
     max_points_per_batch: usize,
 ) -> Result<Vec<Vec<BackfillPoint>>, SpoolError> {
+    let shards = store.list_shards()?;
+    let first = shards.partition_point(|s| date_start_ms(s.date) + DAY_MS <= after_bucket_ts);
     let points = BackfillIndex::default().select(
         store,
-        &store.list_shards()?,
+        &shards[first..],
         now,
-        after_bucket_ts,
+        |ts| ts <= after_bucket_ts,
         bucket_seconds.clamp(300, 900),
         usize::MAX,
     )?;
@@ -214,7 +225,7 @@ pub fn build_daily_rollup_batches<P: DiskSpaceProvider>(
         store,
         &store.list_shards()?,
         now,
-        after_bucket_ts,
+        |ts| ts <= after_bucket_ts,
         86_400,
         usize::MAX,
     )?;
@@ -454,6 +465,54 @@ mod tests {
     use crate::store::SpoolConfig;
     use chrono::TimeZone;
     use tempfile::tempdir;
+
+    #[test]
+    fn append_during_request_only_confirms_keys_in_the_sent_snapshot() -> Result<(), SpoolError> {
+        use crate::CursorStore;
+
+        let dir = tempdir()?;
+        let mut spool = SpoolStore::open(SpoolConfig::with_defaults(dir.path()))?;
+        let mut cursor = CursorStore::open(dir.path())?;
+        let mut index = BackfillIndex::default();
+        let start = Utc.with_ymd_and_hms(2026, 6, 10, 12, 0, 0).unwrap();
+        let at = |minute| start + Duration::minutes(minute);
+        let sample = |minute| MetricSample {
+            timestamp: at(minute).timestamp_millis(),
+            cpu: minute as f64,
+            ..MetricSample::default()
+        };
+        for minute in [0, 20] {
+            spool.write_batch_at([sample(minute)], at(minute))?;
+        }
+        let sent = index.next_batch(&spool, at(30), cursor.current(), 600, 24)?;
+        assert_eq!(sent.len(), 2);
+        // 请求在途时原分片又写入一个同键样本和一个独立的旧桶。
+        for minute in [1, 10] {
+            spool.write_batch_at([sample(minute)], at(minute))?;
+        }
+        cursor.acknowledge(&sent, at(30))?;
+        let late = index.next_batch(&spool, at(30), cursor.current(), 600, 24)?;
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].bucket_ts(), at(10).timestamp_millis());
+        cursor.acknowledge(&late, at(30))?;
+        assert_eq!(index.reads(), 2);
+        let archived = start + Duration::days(9);
+        let daily = index.next_batch(&spool, archived, cursor.current(), 600, 24)?;
+        let [BackfillPoint::DailyRollup(day)] = daily.as_slice() else {
+            panic!("缺少独立日汇总");
+        };
+        assert_eq!(day.sample_count, 4);
+        cursor.acknowledge(&daily, archived)?;
+        let restarted = CursorStore::open(dir.path())?;
+        for now in [at(30), archived, archived] {
+            assert_eq!(
+                index.next_batch(&spool, now, restarted.current(), 600, 24)?,
+                Vec::<BackfillPoint>::new()
+            );
+        }
+        assert_eq!(index.reads(), 4, "退回细桶窗口时只重建一次缓存");
+        Ok(())
+    }
 
     #[test]
     fn downsamples_recent_into_10m_buckets_and_old_into_daily_rollups() {
