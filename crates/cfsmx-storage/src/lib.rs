@@ -123,12 +123,9 @@ pub fn reader(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+#[cfg(unix)]
 fn sync_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    File::open(path)?.sync_all()
 }
 
 fn private_temp(dir: &Path) -> io::Result<NamedTempFile> {
@@ -146,7 +143,9 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|err| err.error)?;
-    sync_dir(dir)
+    #[cfg(unix)]
+    sync_dir(dir)?;
+    Ok(())
 }
 
 /// 隔离损坏的自有文件，保留原始字节，使用不同的随机名称。
@@ -172,8 +171,12 @@ pub fn quarantine(path: &Path) -> io::Result<()> {
         let _ = fs::remove_file(dest);
         return Err(err);
     }
-    sync_dir(&dir)?;
-    sync_dir(parent(path))
+    #[cfg(unix)]
+    {
+        sync_dir(&dir)?;
+        sync_dir(parent(path))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
