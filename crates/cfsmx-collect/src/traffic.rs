@@ -244,19 +244,23 @@ impl TrafficLedger {
             if saved.last_check > 0
                 && (saved.interface.is_empty() || first.interface == saved.interface)
                 && first.period_start == self.state.period_start
-                && (first.period_start == 0
-                    || saved.last_check >= first.period_start
+            {
+                // 与正常采样一致：跨月只清旧总额，仍计入同一网卡到首样本的差额。
+                let same_period = first.period_start == 0
+                    || saved.period_start == first.period_start
+                    || (saved.period_start == 0 && saved.last_check >= first.period_start)
                     || is_within_period_tz_tolerance(
                         saved.period_start,
                         first.period_start,
                         saved.last_check,
-                    ))
-            {
+                    );
+                if same_period {
+                    self.state.rx_period = self.state.rx_period.saturating_add(saved.rx_period);
+                    self.state.tx_period = self.state.tx_period.saturating_add(saved.tx_period);
+                }
                 let same_source = saved.source_fp.is_empty()
                     || first.source_fp.is_empty()
                     || first.source_fp == saved.source_fp;
-                self.state.rx_period = self.state.rx_period.saturating_add(saved.rx_period);
-                self.state.tx_period = self.state.tx_period.saturating_add(saved.tx_period);
                 if same_source {
                     self.state.rx_period = self
                         .state
@@ -468,6 +472,45 @@ mod tests {
     use super::*;
     use chrono::{FixedOffset, Utc};
     use tempfile::tempdir;
+
+    #[test]
+    fn delayed_open_matches_normal_collection_across_billing_reset() -> Result<(), TrafficError> {
+        let reset = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let counters = |rx, source: &str| NetBytes {
+            rx,
+            tx: rx * 2,
+            fingerprint: source.into(),
+        };
+        // 覆盖首样本在新账期、重试期间跨月、网卡更换和计数器重置。
+        for (offset, raw, source) in [(1, 150, "a"), (-1, 150, "a"), (1, 150, "b"), (1, 5, "a")] {
+            let dir = tempdir()?;
+            let path = dir.path().join("traffic.json");
+            let mut normal = TrafficLedger::open(&path)?;
+            normal.update_at(&counters(10, "a"), 1, "", &(reset - Duration::minutes(2)));
+            normal.update_at(&counters(100, "a"), 1, "", &(reset - Duration::minutes(1)));
+            normal.flush()?;
+
+            std::fs::remove_file(&path)?;
+            std::fs::create_dir(&path)?;
+            let mut delayed = TrafficLedger::open_for_collection(&path);
+            for (seconds, count) in [(offset, raw), (5, raw + 20)] {
+                let at = reset + Duration::seconds(seconds);
+                let bytes = counters(count, source);
+                normal.update_at(&bytes, 1, "", &at);
+                delayed.update_at(&bytes, 1, "", &at);
+                assert!(delayed.flush().is_err());
+            }
+            std::fs::remove_dir(&path)?;
+            delayed.flush()?;
+            assert_eq!(
+                delayed.state(),
+                normal.state(),
+                "首样本相对月界 {offset}s，网卡 {source}"
+            );
+            assert_eq!(TrafficLedger::open(&path)?.state(), normal.state());
+        }
+        Ok(())
+    }
 
     #[test]
     fn accumulates_handles_reboot_and_rolls_over_monthly() {
