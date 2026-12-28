@@ -37,7 +37,8 @@ Whenever live reporting fails due to network outage, panel `429`/`503`, or `5xx`
 2. **Max Footprint (`max_bytes = 500 MiB`)**: Oldest daily shards are evicted FIFO until total spool size `<= 500 MiB`.
 3. **Host Disk Protection (`min_free_disk_percent = 5.0%`)**: Before writing, free disk percentage on the spool filesystem is checked. If `< 5.0%`, existing shards are evicted FIFO; if free space STILL remains `< 5.0%`, new writes pause (`WriteOutcome::PausedLowDisk`) with a warning log so the agent never fills the host disk.
 
-Corrupted individual JSON lines are skipped on read; unreadable gzip shards are quarantined into `<spool_dir>/corrupt/` without crashing the daemon.
+- 截断分片若仍能解码完整记录，探针先将损坏原件同步到本分区的 `corrupt` 目录，再原子重建活动分片，最后按正常批次补传。原件按内容去重，无法解码的记录不能恢复。导出只读取可用记录。隔离原件不计入活动分片配额，需另留空间并定期备份核对。
+- 修复空间不足、隔离或替换失败时，保留原件并退避重试。删除失败会停止本次回收并报错。过期或写入后立即淘汰的批次返回 `WriteOutcome::Evicted`，分别报告留存与丢弃数。
 
 ## Six-Step Atomic Self-Update
 

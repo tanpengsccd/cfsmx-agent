@@ -48,6 +48,18 @@ pub struct TrafficState {
     pub source_fp: String,
 }
 
+impl TrafficState {
+    fn counter_delta(&self, rx: u64, tx: u64) -> (u64, u64) {
+        if rx < self.rx_prev || tx < self.tx_prev {
+            tracing::warn!("网卡计数器回绕或重置，无法还原中断期间未持久化的流量，请核对月累计");
+        }
+        (
+            rx.saturating_sub(self.rx_prev),
+            tx.saturating_sub(self.tx_prev),
+        )
+    }
+}
+
 // 日期表示当地实际计费日，不能用两次午夜的 UTC 秒差判定是否换月。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Cycle {
@@ -272,9 +284,7 @@ impl TrafficLedger {
             return (self.state.rx_period, self.state.tx_period);
         }
 
-        // Reboot or 64-bit counter reset: current < prev => saturating_sub yields 0 to prevent regression.
-        let rx_delta = current.rx.saturating_sub(self.state.rx_prev);
-        let tx_delta = current.tx.saturating_sub(self.state.tx_prev);
+        let (rx_delta, tx_delta) = self.state.counter_delta(current.rx, current.tx);
 
         if rolled {
             self.state.rx_period = rx_delta;
@@ -349,14 +359,9 @@ impl TrafficLedger {
             || first.source_fp.is_empty()
             || first.source_fp == saved.source_fp;
         if same_source && saved.last_check > 0 {
-            self.state.rx_period = self
-                .state
-                .rx_period
-                .saturating_add(first.rx_prev.saturating_sub(saved.rx_prev));
-            self.state.tx_period = self
-                .state
-                .tx_period
-                .saturating_add(first.tx_prev.saturating_sub(saved.tx_prev));
+            let (rx, tx) = saved.counter_delta(first.rx_prev, first.tx_prev);
+            self.state.rx_period = self.state.rx_period.saturating_add(rx);
+            self.state.tx_period = self.state.tx_period.saturating_add(tx);
         }
     }
 

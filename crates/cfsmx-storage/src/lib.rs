@@ -1,6 +1,7 @@
 //! 探针自己的持久化文件。禁止通过链接修改第三方文件。
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
@@ -148,8 +149,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// 隔离损坏的自有文件，保留原始字节，使用不同的随机名称。
-pub fn quarantine(path: &Path) -> io::Result<()> {
+fn quarantine_dir(path: &Path) -> io::Result<std::path::PathBuf> {
     protect(path)?;
     let dir = parent(path).join("corrupt");
     create_dir(&dir)?;
@@ -159,6 +159,48 @@ pub fn quarantine(path: &Path) -> io::Result<()> {
             "invalid quarantine directory",
         ));
     }
+    Ok(dir)
+}
+
+// 摘要只用于识别同一份损坏原件，写回失败时重试不重复占用磁盘。
+fn content_digest(file: &mut File) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    io::copy(file, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+/// 先保存原件，再原子替换活动文件。任一步失败时至少有一份完整原件。
+pub fn repair(path: &Path, recovered: &[u8]) -> io::Result<()> {
+    let dir = quarantine_dir(path)?;
+    let mut original = reader(path)?;
+    let digest = content_digest(&mut original)?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(&digest);
+    let backup = dir.join(name);
+    if backup.try_exists()? {
+        protect(&backup)?;
+        if content_digest(&mut reader(&backup)?)? != digest {
+            return Err(io::Error::other("隔离原件内容不匹配，已停止修复"));
+        }
+    } else {
+        let mut temp = private_temp(&dir)?;
+        original.rewind()?;
+        io::copy(&mut original, temp.as_file_mut())?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&backup).map_err(|err| err.error)?;
+    }
+    #[cfg(unix)]
+    {
+        sync_dir(&dir)?;
+        sync_dir(parent(path))?;
+    }
+    replace(path, recovered)
+}
+
+/// 隔离损坏的自有文件，保留原始字节，使用不同的随机名称。
+pub fn quarantine(path: &Path) -> io::Result<()> {
+    let dir = quarantine_dir(path)?;
     let mut prefix = path.file_name().unwrap_or_default().to_os_string();
     prefix.push(".");
     let dest = tempfile::Builder::new()
@@ -182,6 +224,35 @@ pub fn quarantine(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_repair_reuses_verified_private_backup() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("2026-12-27.jsonl.gz");
+        let corrupt = root.path().join("corrupt");
+        fs::write(&path, b"damaged")?;
+        repair(&path, b"repaired")?;
+        let backup = fs::read_dir(&corrupt)?.next().unwrap()?.path();
+        assert_eq!(fs::read(&backup)?, b"damaged");
+        // 模拟原件已同步、替换尚未发生时重启。
+        fs::write(&path, b"damaged")?;
+        repair(&path, b"repaired")?;
+        assert_eq!(fs::read_dir(&corrupt)?.count(), 1);
+        assert_eq!(fs::read(&path)?, b"repaired");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&path, &backup] {
+                assert_eq!(fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
+            }
+        }
+        fs::write(&backup, b"different")?;
+        fs::write(&path, b"damaged")?;
+        assert!(repair(&path, b"repaired").is_err());
+        assert_eq!(fs::read(&path)?, b"damaged");
+        assert_eq!(fs::read(backup)?, b"different");
+        Ok(())
+    }
 
     #[test]
     fn private_temp_is_exclusive_and_failure_keeps_the_previous_snapshot() -> io::Result<()> {

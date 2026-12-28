@@ -67,7 +67,7 @@ pub fn export_samples<P: DiskSpaceProvider, W: Write>(
             }
         }
         summary.shards_scanned += 1;
-        for sample in store.read_shard_resilient(&shard)? {
+        for sample in store.read_shard(&shard, false)? {
             if let Some(f) = from_ms {
                 if sample.timestamp < f {
                     continue;

@@ -121,6 +121,13 @@ pub enum WriteOutcome {
     Buffered,
     /// Flushed durably to daily `.jsonl.gz` shard(s).
     Flushed(usize),
+    /// 本批有样本超出保留范围或被立即淘汰，单独报告实际留存和丢弃数量。
+    Evicted {
+        /// 本批写入后仍可读取的样本数。
+        retained: usize,
+        /// 已被容量、日期或低磁盘保护淘汰的样本数。
+        dropped: usize,
+    },
     /// Paused because host disk remained below `min_free_disk_percent` even after FIFO eviction.
     PausedLowDisk,
 }
@@ -392,16 +399,24 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
             return Err(std::io::Error::other("共享离线目录已满，请核对其他节点及旧分片").into());
         }
         let batch = std::mem::take(&mut self.pending);
-        let written = batch.len();
+        let attempted = batch.len();
+        let cutoff = (now - Duration::days(i64::from(self.config.max_age_days))).date_naive();
+        let mut written = BTreeMap::new();
         let mut by_date: BTreeMap<NaiveDate, Vec<MetricSample>> = BTreeMap::new();
         for sample in batch {
             let date = Utc
                 .timestamp_millis_opt(sample.timestamp)
                 .single()
                 .map_or_else(|| now.date_naive(), |dt| dt.date_naive());
-            by_date.entry(date).or_default().push(sample);
+            if date >= cutoff {
+                by_date.entry(date).or_default().push(sample);
+            }
         }
 
+        let expired = attempted - by_date.values().map(Vec::len).sum::<usize>();
+        if expired > 0 {
+            warn!(expired, "离线样本超过保留期，已跳过");
+        }
         while let Some((date, samples)) = by_date.pop_first() {
             let result = (|| {
                 let member = gzip_member(&samples)?;
@@ -424,11 +439,23 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
                 self.pending.extend(by_date.into_values().flatten());
                 return Err(err);
             }
+            written.insert(date, samples.len());
         }
-
-        // Re-check byte cap immediately after writing in case this write crossed max_bytes.
-        let _ = self.patrol(now, quota)?;
-        Ok(WriteOutcome::Flushed(written))
+        self.patrol(now, quota)?;
+        let retained = self
+            .list_shards()?
+            .iter()
+            .filter_map(|s| written.get(&s.date))
+            .sum::<usize>();
+        let dropped = attempted - retained;
+        if dropped > 0 {
+            warn!(
+                retained,
+                dropped, "离线批次未全部留存，请核对保留期和磁盘容量"
+            );
+            return Ok(WriteOutcome::Evicted { retained, dropped });
+        }
+        Ok(WriteOutcome::Flushed(retained))
     }
 
     // 其他节点及未认领的旧分片只计入容量，绝不由当前节点清理。
@@ -456,7 +483,15 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
     }
 
     fn patrol(&self, now: DateTime<Utc>, quota: u64) -> Result<PatrolReport, SpoolError> {
-        let mut shards = self.list_shards()?;
+        self.patrol_shards(now, quota, self.list_shards()?)
+    }
+
+    fn patrol_shards(
+        &self,
+        now: DateTime<Utc>,
+        quota: u64,
+        mut shards: Vec<ShardInfo>,
+    ) -> Result<PatrolReport, SpoolError> {
         let mut report = PatrolReport::default();
 
         // 1. Age limit (FIFO oldest first)
@@ -478,11 +513,10 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
         let mut idx = 0usize;
         while total_bytes > quota && idx < shards.len() {
             let victim = &shards[idx];
-            if fs::remove_file(&victim.path).is_ok() {
-                total_bytes = total_bytes.saturating_sub(victim.size_bytes);
-                report.evicted_bytes += 1;
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(victim.size_bytes);
-            }
+            fs::remove_file(&victim.path)?;
+            total_bytes = total_bytes.saturating_sub(victim.size_bytes);
+            report.evicted_bytes += 1;
+            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(victim.size_bytes);
             idx += 1;
         }
         if total_bytes > quota {
@@ -509,12 +543,11 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
                         break;
                     }
                     let victim = &shards[evict_idx];
-                    if fs::remove_file(&victim.path).is_ok() {
-                        total_bytes = total_bytes.saturating_sub(victim.size_bytes);
-                        report.evicted_low_disk += 1;
-                        report.reclaimed_bytes =
-                            report.reclaimed_bytes.saturating_add(victim.size_bytes);
-                    }
+                    fs::remove_file(&victim.path)?;
+                    total_bytes = total_bytes.saturating_sub(victim.size_bytes);
+                    report.evicted_low_disk += 1;
+                    report.reclaimed_bytes =
+                        report.reclaimed_bytes.saturating_add(victim.size_bytes);
                     evict_idx += 1;
                 }
                 let final_space = self
@@ -562,8 +595,17 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
     }
 
     /// Reads all valid [`MetricSample`] lines from a shard, skipping corrupted JSON lines.
-    /// If the gzip container itself is unreadable, quarantines the shard into `corrupt/` and returns empty.
+    /// 读取到截断尾部时，保留原件并原子重建健康前缀，确保后续批次可重启续传。
     pub fn read_shard_resilient(&self, shard: &ShardInfo) -> Result<Vec<MetricSample>, SpoolError> {
+        self.read_shard(shard, true)
+    }
+
+    // 导出只返回可读前缀，尤其不能替未绑定旧目录擅自迁移或隔离数据。
+    pub(crate) fn read_shard(
+        &self,
+        shard: &ShardInfo,
+        repair: bool,
+    ) -> Result<Vec<MetricSample>, SpoolError> {
         let file = cfsmx_storage::reader(&shard.path)?;
         let decoder = MultiGzDecoder::new(file.take(shard.size_bytes));
         let mut reader = BufReader::new(decoder);
@@ -601,14 +643,12 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
                         path = %shard.path.display(),
                         error = %err,
                         recovered_samples = samples.len(),
-                        "corrupt gzip shard detected; quarantining to corrupt/"
+                        repair,
+                        "离线分片损坏，仅能恢复完整记录"
                     );
-                    let _guard = self.lock_writes();
-                    let meta = fs::metadata(&shard.path)?;
-                    if meta.len() != shard.size_bytes || meta.modified()? != shard.modified {
-                        return Err(err.into());
+                    if repair {
+                        self.repair_shard(shard, &samples)?;
                     }
-                    cfsmx_storage::quarantine(&shard.path)?;
                     break;
                 }
             }
@@ -622,6 +662,39 @@ impl<P: DiskSpaceProvider> SpoolStore<P> {
             );
         }
         Ok(samples)
+    }
+
+    fn repair_shard(&self, shard: &ShardInfo, samples: &[MetricSample]) -> Result<(), SpoolError> {
+        let member = gzip_member(samples)?;
+        let _root_lock = self.quota_root.as_deref().map(lock_root).transpose()?;
+        let _guard = self.lock_writes();
+        let meta = fs::symlink_metadata(&shard.path)?;
+        if !meta.is_file()
+            || meta.len() != shard.size_bytes
+            || meta.modified()? != shard.modified
+            || shard.path != self.shard_path(shard.date)
+        {
+            return Err(std::io::Error::other("分片已变化，稍后重新扫描").into());
+        }
+        if samples.is_empty() {
+            cfsmx_storage::quarantine(&shard.path)?;
+            return Ok(());
+        }
+        let other = shard_bytes(&self.config.dir)?.saturating_sub(shard.size_bytes);
+        let bytes = member.len() as u64;
+        if bytes.saturating_add(other) > self.available_quota()? {
+            return Err(std::io::Error::other("修复后活动分片超限，保留原件等待重试").into());
+        }
+        if let Some(mut disk) = self.disk_provider.disk_space(&self.config.dir) {
+            disk.available_bytes = disk
+                .available_bytes
+                .saturating_sub(shard.size_bytes.saturating_add(bytes));
+            if disk.free_percent() < self.config.min_free_disk_percent {
+                return Err(std::io::Error::other("磁盘不足以保存原件和修复分片，稍后重试").into());
+            }
+        }
+        cfsmx_storage::repair(&shard.path, &member)?;
+        Ok(())
     }
 
     /// Returns total disk bytes currently occupied by all active shards.
@@ -711,6 +784,49 @@ mod tests {
             ram_used: 1024,
             ..MetricSample::default()
         }
+    }
+
+    #[test]
+    fn failed_fifo_delete_never_reclaims_bytes_or_skips_to_the_next_day() -> Result<(), SpoolError>
+    {
+        let root = tempdir()?;
+        let available = Arc::new(AtomicU64::new(50_000_000));
+        let disk = FakeDisk {
+            total: 100_000_000,
+            available: available.clone(),
+        };
+        let now = Utc.with_ymd_and_hms(2026, 12, 27, 12, 0, 0).unwrap();
+        let mut store =
+            SpoolStore::with_disk_provider(SpoolConfig::with_defaults(root.path()), disk)?;
+        store.write_batch_at(
+            [
+                sample_at((now - Duration::days(1)).timestamp_millis(), 11.0),
+                sample_at(now.timestamp_millis(), 22.0),
+            ],
+            now,
+        )?;
+        let before = store.total_bytes()?;
+        let mut snapshot = store.list_shards()?;
+        let oldest = snapshot[0].size_bytes;
+        // 注入系统级删除错误。即使使用特权账号也无法用 remove_file 删除目录。
+        snapshot[0].path = root.path().to_owned();
+        for (at, cap, free) in [
+            (now + Duration::days(365), before, 50_000_000),
+            (now, before - 1, 50_000_000),
+            (now, before, 1_000_000),
+        ] {
+            available.store(free, Ordering::SeqCst);
+            assert!(store.patrol_shards(at, cap, snapshot.clone()).is_err());
+            assert_eq!(store.total_bytes()?, before);
+            assert_eq!(store.list_shards()?.len(), 2);
+        }
+        available.store(50_000_000, Ordering::SeqCst);
+        let report = store.patrol(now, before - 1)?;
+        assert_eq!(report.evicted_bytes, 1);
+        assert_eq!(report.reclaimed_bytes, oldest);
+        assert_eq!(report.remaining_bytes, store.total_bytes()?);
+        assert_eq!(report.remaining_bytes, before - oldest);
+        Ok(())
     }
 
     #[test]

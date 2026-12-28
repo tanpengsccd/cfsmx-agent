@@ -1056,3 +1056,303 @@ fn quota_error_retains_at_most_600_samples_without_evicting_another_owner() -> a
     assert!(b.total_bytes()? <= total + 1);
     Ok(())
 }
+
+fn truncate_tail(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = fs::read(path)?;
+    bytes.truncate(bytes.len() - 5);
+    fs::write(path, &bytes)?;
+    Ok(bytes)
+}
+
+// 每一轮由独立进程重新打开归属目录、分片和游标。
+#[tokio::test]
+async fn truncated_members_replay_all_valid_points_across_processes() -> anyhow::Result<()> {
+    use std::process::Command;
+    let now = instant() + TimeDelta::hours(8);
+    let beginning = now - TimeDelta::minutes(400);
+    if let Some(root) = std::env::var_os("CFSMX_TEST_REPLAY_DIR") {
+        cfsmx_agent::init_tls_provider();
+        let cfg = AgentConfig {
+            worker_url: std::env::var("CFSMX_TEST_REPLAY_URL")?,
+            server_id: "demo-a".into(),
+            secret: "demo_token_placeholder".into(),
+            ..Default::default()
+        };
+        let spool = offline(std::path::Path::new(&root), &cfg)?;
+        let mut cursor = CursorStore::open(&spool.config().dir)?;
+        let out = BackfillScheduler::new()
+            .tick(&cfg, &spool, &mut cursor, now)
+            .await;
+        assert!(
+            matches!(
+                out,
+                BackfillStepOutcome::Uploaded { .. } | BackfillStepOutcome::Backoff { .. }
+            ),
+            "{out:?}"
+        );
+        return Ok(());
+    }
+    let root = tempdir()?;
+    let (listener, mut cfg) = panel().await?;
+    cfg.server_id = "demo-a".into();
+    let mut store = offline(root.path(), &cfg)?;
+    for i in 0..40 {
+        store.write_batch_at(
+            [marked(
+                beginning + TimeDelta::minutes(i64::from(i) * 10),
+                f64::from(i),
+            )],
+            now,
+        )?;
+    }
+    let path = store.list_shards()?.remove(0).path;
+    let damaged = truncate_tail(&path)?;
+    let cursor = || -> anyhow::Result<i64> {
+        Ok(CursorStore::open(&store.config().dir)?
+            .current()
+            .last_history_bucket_ts)
+    };
+    for (start, count, code) in [(0, 24, 503), (0, 24, 200), (24, 16, 200)] {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "truncated_members_replay_all_valid_points_across_processes",
+            ])
+            .env("CFSMX_TEST_REPLAY_DIR", root.path())
+            .env("CFSMX_TEST_REPLAY_URL", &cfg.worker_url)
+            .spawn()?;
+        let (stream, req) = receive(&listener).await?;
+        assert_eq!(req.server_id, cfg.server_id);
+        assert_eq!(req.points.len(), count);
+        for (index, sent) in req.points.iter().enumerate() {
+            let marker = u32::try_from(start + index)?;
+            assert_eq!(
+                sent.bucket_ts(),
+                (beginning + TimeDelta::minutes(i64::from(marker) * 10)).timestamp_millis()
+            );
+            assert_eq!(serde_json::to_value(sent)?["cpu_avg"], f64::from(marker));
+        }
+        let high = req.points[count - 1].bucket_ts();
+        reply(stream, code, &ack(count, 0, high)).await?;
+        assert!(child.wait()?.success());
+        assert_eq!(cursor()?, if code == 200 { high } else { 0 });
+        assert!(path.exists(), "已解码样本须在响应前持久化");
+    }
+    let backup =
+        fs::read_dir(store.config().dir.join("corrupt"))?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(backup.len(), 1);
+    assert_eq!(fs::read(backup[0].path())?, damaged);
+    let mut scheduler = BackfillScheduler::new();
+    let mut last = CursorStore::open(&store.config().dir)?;
+    for _ in 0..3 {
+        assert_eq!(
+            scheduler.tick(&cfg, &store, &mut last, now).await,
+            BackfillStepOutcome::Idle
+        );
+    }
+    assert_eq!(scheduler.shard_reads(), 1);
+    cfg.server_id = "demo-b".into();
+    let other = offline(root.path(), &cfg)?;
+    assert_eq!(other.list_shards()?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_repair_never_removes_the_source_or_confirms_a_bucket() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let now = instant();
+    let (listener, cfg) = panel().await?;
+    let mut writer = offline(root.path(), &cfg)?;
+    let at = now - TimeDelta::minutes(10);
+    writer.write_batch_at([marked(at, 51.0)], now)?;
+    let path = writer.list_shards()?.remove(0).path;
+    let damaged = truncate_tail(&path)?;
+    let corrupt = writer.config().dir.join("corrupt");
+    fs::write(&corrupt, b"occupied")?;
+    let mut cursor = CursorStore::open(&writer.config().dir)?;
+    let mut tiny = SpoolConfig::with_defaults(root.path());
+    tiny.max_bytes = 1;
+    let limited = Destination::from_config(&cfg).unwrap().open_spool(tiny)?;
+    for spool in [&writer, &limited] {
+        assert!(matches!(
+            BackfillScheduler::new()
+                .tick(&cfg, spool, &mut cursor, now)
+                .await,
+            BackfillStepOutcome::Backoff { .. }
+        ));
+        assert_eq!(cursor.current().last_history_bucket_ts, 0);
+        assert_eq!(fs::read(&path)?, damaged);
+        if corrupt.is_file() {
+            fs::remove_file(&corrupt)?;
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+    let mut scheduler = BackfillScheduler::new();
+    let serve = async {
+        let (stream, req) = receive(&listener).await?;
+        check_point(&req, &cfg.server_id, 51.0, at)?;
+        reply(stream, 200, &ack(1, 0, at.timestamp_millis())).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (out, done) = tokio::join!(scheduler.tick(&cfg, &writer, &mut cursor, now), serve);
+    done?;
+    assert!(matches!(out, BackfillStepOutcome::Uploaded { .. }));
+    assert_eq!(
+        writer.read_shard_resilient(&writer.list_shards()?[0])?,
+        [marked(at, 51.0)]
+    );
+    Ok(())
+}
+
+#[test]
+fn expired_and_immediately_evicted_samples_are_not_reported_as_durable() -> anyhow::Result<()> {
+    use cfsmx_spool::WriteOutcome;
+    let root = tempdir()?;
+    let now = instant();
+    let mut config = SpoolConfig::with_defaults(root.path());
+    let mut store = SpoolStore::open(config.clone())?;
+    let stale = sample(now - TimeDelta::days(366));
+    let mixed = store.write_batch_at([stale, sample(now)], now)?;
+    assert_eq!(
+        mixed,
+        WriteOutcome::Evicted {
+            retained: 1,
+            dropped: 1
+        }
+    );
+    assert_eq!(
+        store.read_shard_resilient(&store.list_shards()?[0])?,
+        [sample(now)]
+    );
+    config.max_bytes = 1;
+    let mut tiny = SpoolStore::open(config)?;
+    assert_eq!(
+        tiny.write_batch_at([sample(now)], now)?,
+        WriteOutcome::Evicted {
+            retained: 0,
+            dropped: 1
+        }
+    );
+    assert!(tiny.total_bytes()? <= 1);
+    Ok(())
+}
+
+#[test]
+fn volatile_retry_bound_and_counter_reset_are_explicit() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let now = instant();
+    let log = root.path().join("warnings");
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(fs::File::create(&log)?)
+        .finish();
+    let _scope = tracing::subscriber::set_default(subscriber);
+    let dir = root.path().join("spool");
+    let mut store = SpoolStore::open(SpoolConfig::with_defaults(&dir))?;
+    let blocked = dir.join(format!("{}.jsonl.gz", now.date_naive()));
+    fs::create_dir(&blocked)?;
+    let batch = (0..607).map(|n| sample(now + TimeDelta::seconds(n)));
+    assert!(store.write_batch_at(batch, now).is_err());
+    assert_eq!(store.pending_len(), 600);
+    assert_eq!(
+        SpoolStore::open(SpoolConfig::with_defaults(&dir))?.pending_len(),
+        0
+    );
+    fs::remove_dir(&blocked)?;
+    store.flush_at(now)?;
+    let samples = store.read_shard_resilient(&store.list_shards()?[0])?;
+    assert_eq!(samples.len(), 600);
+    assert_eq!(samples[0].timestamp, now.timestamp_millis());
+    assert_eq!(
+        samples[599].timestamp,
+        (now + TimeDelta::seconds(599)).timestamp_millis()
+    );
+
+    let path = root.path().join("traffic.json");
+    let raw = |rx| NetBytes {
+        rx,
+        tx: rx * 2,
+        fingerprint: "demo".into(),
+    };
+    let mut ledger = TrafficLedger::open(&path)?;
+    ledger.update_at(&raw(10), 1, "", &now);
+    ledger.update_at(&raw(110), 1, "", &now);
+    ledger.flush()?;
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    for n in 111..=171 {
+        ledger.update_at(&raw(n), 1, "", &now);
+        assert!(ledger.flush().is_err());
+    }
+    assert_eq!(ledger.state().rx_period, 161);
+    drop(ledger);
+    fs::remove_dir(&path)?;
+    // 恢复镜像后，原始计数连续可以补差。若同时重置，仅能恢复上次落盘累计。
+    let mut continuous = TrafficLedger::open(&path)?;
+    assert_eq!(continuous.update_at(&raw(172), 1, "", &now), (162, 324));
+    let mut restarted = TrafficLedger::open(&path)?;
+    assert_eq!(restarted.update_at(&raw(2), 1, "", &now), (100, 200));
+    assert_eq!(restarted.update_at(&raw(5), 1, "", &now), (103, 206));
+    restarted.flush()?;
+    let warnings = fs::read_to_string(log)?;
+    assert!(
+        warnings.contains("重试缓冲已满") && warnings.contains("dropped=7"),
+        "{warnings}"
+    );
+    assert!(warnings.contains("网卡计数器回绕或重置"), "{warnings}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_export_keeps_damaged_original_unassigned() -> anyhow::Result<()> {
+    use cfsmx_spool::{export_samples, ExportFormat, ExportOptions};
+    let root = tempdir()?;
+    let now = instant();
+    let (listener, cfg) = panel().await?;
+    let mut old = SpoolStore::open(SpoolConfig::with_defaults(root.path()))?;
+    old.write_batch_at([marked(now - TimeDelta::minutes(10), 43.0)], now)?;
+    let path = old.list_shards()?.remove(0).path;
+    let original = truncate_tail(&path)?;
+    let options = ExportOptions {
+        from: None,
+        to: None,
+        format: ExportFormat::Jsonl,
+    };
+    for _ in 0..2 {
+        let mut out = Vec::new();
+        let report = export_samples(&old, &options, &mut out)?;
+        assert_eq!(report.samples_exported, 1);
+        assert_eq!(
+            serde_json::from_slice::<MetricSample>(&out)?,
+            marked(now - TimeDelta::minutes(10), 43.0)
+        );
+        assert_eq!(fs::read(&path)?, original);
+    }
+    let mut cursor = CursorStore::open(root.path())?;
+    assert!(matches!(
+        BackfillScheduler::new()
+            .tick(&cfg, &old, &mut cursor, now)
+            .await,
+        BackfillStepOutcome::Backoff { .. }
+    ));
+    let fresh = offline(root.path(), &cfg)?;
+    let mut current = CursorStore::open(&fresh.config().dir)?;
+    assert_eq!(
+        BackfillScheduler::new()
+            .tick(&cfg, &fresh, &mut current, now)
+            .await,
+        BackfillStepOutcome::Idle
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&path)?, original);
+    Ok(())
+}
