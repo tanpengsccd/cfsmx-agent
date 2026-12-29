@@ -74,8 +74,8 @@ jobs:
           if-no-files-found: error
 
   build-darwin:
-    name: Build (darwin-amd64 & darwin-arm64)
-    runs-on: xcode-27
+    name: Build (macos-15 · darwin-amd64 & darwin-arm64)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -151,8 +151,8 @@ jobs:
           python3 -u .github/scripts/docker_smoke.py arm64 "$RUNNER_TEMP/smoke/cfsmx-agent-linux-arm64" "$GITHUB_SHA"
 
   test-and-build-darwin:
-    name: Test & Build (xcode-27 · darwin-amd64 & darwin-arm64)
-    runs-on: xcode-27
+    name: Test & Build (macos-15 · darwin-amd64 & darwin-arm64)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
