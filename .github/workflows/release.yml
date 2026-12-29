@@ -139,7 +139,7 @@ jobs:
 
   publish-docker:
     name: Publish Multi-Arch Docker Image
-    needs: [build-linux-and-windows]
+    needs: [build-linux-and-windows, publish-release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
