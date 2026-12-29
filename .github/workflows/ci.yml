@@ -118,8 +118,8 @@ jobs:
           if-no-files-found: error
 
   test-and-build-darwin:
-    name: Test & Build (macos-latest · darwin-amd64 & darwin-arm64)
-    runs-on: macos-latest
+    name: Test & Build (xcode-27 · darwin-amd64 & darwin-arm64)
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
         with:
