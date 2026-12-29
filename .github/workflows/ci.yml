@@ -45,6 +45,8 @@ jobs:
   build-linux-and-windows:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
+    outputs:
+      arm64_sha256: ${{ steps.arm64.outputs.sha256 }}
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +110,13 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/beta' && matrix.target == 'x86_64-unknown-linux-musl'
         timeout-minutes: 8
         run: python3 -u .github/scripts/docker_smoke.py amd64 dist/${{ matrix.asset }} "$GITHUB_SHA"
+      - name: Record Linux arm64 binary digest
+        id: arm64
+        if: github.event_name == 'push' && github.ref == 'refs/heads/beta' && matrix.target == 'aarch64-unknown-linux-musl'
+        shell: bash
+        run: |
+          digest=$(sha256sum "dist/${{ matrix.asset }}")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Keep beta CI binaries for verification
         if: github.event_name == 'push' && github.ref == 'refs/heads/beta'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -116,6 +125,30 @@ jobs:
           path: dist/${{ matrix.asset }}
           retention-days: 1
           if-no-files-found: error
+
+  docker-arm64:
+    name: Native arm64 Docker report and restart
+    needs: build-linux-and-windows
+    if: github.event_name == 'push' && github.ref == 'refs/heads/beta' && !github.event.repository.fork && !github.event.deleted
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 不传跨运行令牌，只下载本次构建的单一归档。
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-cfsmx-agent-linux-arm64
+          path: ${{ runner.temp }}/smoke
+          digest-mismatch: error
+      - name: Verify and run native arm64 binary
+        timeout-minutes: 8
+        env:
+          ARM64_SHA256: ${{ needs.build-linux-and-windows.outputs.arm64_sha256 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -u .github/scripts/docker_smoke.py arm64 "$RUNNER_TEMP/smoke/cfsmx-agent-linux-arm64" "$GITHUB_SHA"
 
   test-and-build-darwin:
     name: Test & Build (xcode-27 · darwin-amd64 & darwin-arm64)

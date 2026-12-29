@@ -149,7 +149,7 @@ def exercise(stack, temp, agent, fixture, arch, digest):
         info = json.loads(docker("inspect", cid))[0]
         require(info["RestartCount"] == 0 and info["HostConfig"]["PidMode"] == "host",
                 "主机 PID 测试异常重启或参数不符")
-        if arch == "amd64":
+        if platform.system() == "Linux":
             # 仅比较本测试容器主进程的 ELF 与构建产物，用户态翻译器无法通过。
             pid = int(info["State"]["Pid"])
             require(pid > 1, "探针已退出")
@@ -198,25 +198,38 @@ def exercise(stack, temp, agent, fixture, arch, digest):
 
 
 def main():
-    arch, binary, sha = sys.argv[1:]
-    if arch == "amd64":
+    arch, filename, sha = sys.argv[1:]
+    binary = Path(filename)
+    hosted = platform.system() == "Linux"
+    if hosted:
+        runners = {"amd64": ("X64", "x86_64"), "arm64": ("ARM64", "aarch64")}
         require(os.getenv("GITHUB_EVENT_NAME") == "push" and os.getenv("GITHUB_REF") == "refs/heads/beta"
-                and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and os.getenv("RUNNER_ARCH") == "X64"
-                and platform.system() == "Linux" and platform.machine() == "x86_64",
-                "仅允许托管 Linux x64 的 beta 推送")
+                and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and os.getenv("GITHUB_SHA") == sha
+                and runners.get(arch) == (os.getenv("RUNNER_ARCH"), platform.machine()),
+                "仅允许对应架构的托管 Linux 验证本次 beta 推送")
+        if arch == "arm64":
+            folder = Path(os.environ["RUNNER_TEMP"]) / "smoke"
+            require(binary == folder / "cfsmx-agent-linux-arm64" and not folder.is_symlink()
+                    and list(folder.iterdir()) == [binary] and binary.is_file() and not binary.is_symlink(),
+                    "arm64 归档内容异常")
     else:
         require(arch == "arm64" and platform.system() == "Darwin" and platform.machine() == "arm64"
                 and not os.getenv("CI"), "仅允许本机 arm64 预检")
-    machine = docker("version", "-f", "{{.Server.Os}}/{{.Server.Arch}}").decode()
-    data = Path(binary).read_bytes()
-    require(machine == "linux/" + arch and data[:4] == b"\x7fELF"
+    data = binary.read_bytes()
+    require(len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01"
             and int.from_bytes(data[18:20], "little") == {"amd64": 62, "arm64": 183}[arch],
-            "Docker 引擎和 ELF 架构不一致")
+            "ELF 架构不一致")
     digest = hashlib.sha256(data).hexdigest()
+    if hosted and arch == "arm64":
+        require(digest == os.getenv("ARM64_SHA256"), "arm64 文件摘要与构建作业不一致")
+        binary.chmod(0o755)
+    machine = docker("version", "-f", "{{.Server.Os}}/{{.Server.Arch}}").decode()
+    require(machine == "linux/" + arch, "Docker 引擎架构不一致")
     with TemporaryDirectory() as tmp, ExitStack() as stack:
         agent, fixture = images(stack, Path(tmp), arch, binary)
         version = docker("run", "--rm", "--network=none", agent, "version")
-        require(f"commit={sha},".encode() in version, "版本不匹配")
+        target = {"amd64": "x86_64", "arm64": "aarch64"}[arch]
+        require(f"commit={sha}, target={target}-unknown-linux-musl,".encode() in version, "版本不匹配")
         exercise(stack, Path(tmp), agent, fixture, arch, digest)
     print(f"PASS native {machine} sha256={digest} commit={sha}, cleanup complete")
 
