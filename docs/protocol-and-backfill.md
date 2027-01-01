@@ -1,15 +1,15 @@
-# CFSMX Protocol v7 & Tiered Backfill Contract
+# CFSMX Protocol v8 & Tiered Backfill Contract
 
 This document defines the exact wire compatibility between `cfsmx-agent` (Stage 1) and the CFSMX panel backend (including the Stage 2 backfill endpoint).
 
-## 1. Real-Time Reporting (Schema v7)
+## 1. Real-Time Reporting (Schema v8)
 
 ### HTTP `POST /update` (and custom `/u/<path>`)
 
 - **Request Headers**:
   - `Content-Type: application/json`
   - `User-Agent: <cfg.ua>` (default: `cfsm`, matching CFSMX WAF whitelist)
-  - `X-Agent-Config-Schema: 7`
+  - `X-Agent-Config-Schema: 8`
   - `X-Agent-Config-Md5: <32-hex-md5 or "none">`
   - `X-Agent-Version: <semver>`
 - **Response Handling**:
@@ -42,10 +42,11 @@ HTTP 与 WSS 的 `metrics`、每个 `samples[].metrics` 和 history 补传的每
 Must match CFSMX `src/utils/agentConfig.js` byte-for-byte:
 
 ```text
-collect_interval={}&report_interval={}&reset_day={}&schema_version={}&custom_ct={}&custom_cu={}&custom_cm={}&custom_bd={}&interface={}&node_1={}&node_2={}&node_3={}&node_4={}&connection_mode={}[&wss_report_interval={}]&ping_mode={}
+collect_interval={}&report_interval={}&reset_day={}&schema_version={}&custom_ct={}&custom_cu={}&custom_cm={}&custom_bd={}&interface={}&node_1={}&node_2={}&node_3={}&node_4={}&connection_mode={}[&wss_report_interval={}]&ping_mode={}[&ping_timeout_ms={}]
 ```
 
 - `wss_report_interval` is included **only** when `schema_version >= 5` and the server provides it (active WSS `auto` mode).
+- `ping_timeout_ms` (`1000..=10000`, default `3000`) is included **only** when `schema_version >= 8`. Legacy v3–v7 panels/agents omit it and preserve exact legacy `ConfigMD5` hashes.
 - `rx_correction`, `tx_correction`, `ua`, `ping_source`, `account_scope`, `auto_update`, `update_proxy` are **excluded** from `ConfigMD5`.
 - Golden reference vectors verified against Node/CFSMX:
   - WSS `auto` vector -> `095d847e93174fdcb7cc2947587e0d7d`
@@ -53,11 +54,11 @@ collect_interval={}&report_interval={}&reset_day={}&schema_version={}&custom_ct=
 
 ### WSS `/update` Handshake
 
-- URL derived from `WORKER_URL`: `https://` -> `wss://` (or `http://` -> `ws://`), preserving custom path `/u/<path>`, with query `?config_schema=7&config_md5=<md5>`.
+- URL derived from `WORKER_URL`: `https://` -> `wss://` (or `http://` -> `ws://`), preserving custom path `/u/<path>`, with query `?config_schema=8&config_md5=<md5>`.
 - Handshake headers always include:
   - `X-CFSM-Secret: <secret>` (native compliance with CFSMX handshake auth)
   - `User-Agent: <cfg.ua>`
-  - `X-Agent-Config-Schema: 7`
+  - `X-Agent-Config-Schema: 8`
   - `X-Agent-Config-Md5: <md5>`
   - `X-Agent-Version: <semver>`
 - Server responds with `101 Switching Protocols` followed by `{"type":"hello","ts":...,"protocol":"update"}`.
@@ -77,7 +78,7 @@ When an agent recovers from panel downtime or D1 quota exhaustion, live heartbea
 - **Headers**:
   - `Content-Type: application/json`
   - `X-CFSM-Secret: <secret>` (constant-time verified against `env.API_SECRET`)
-  - `X-Agent-Config-Schema: 7`
+  - `X-Agent-Config-Schema: 8`
   - `X-Agent-Version: <semver>`
   - `User-Agent: <cfg.ua>`
 

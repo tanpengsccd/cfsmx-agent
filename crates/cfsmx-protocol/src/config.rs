@@ -1,4 +1,4 @@
-//! Schema v7 agent configuration, validation, serialization, and `ConfigMD5` hashing.
+//! Schema v8 agent configuration, validation, serialization, and `ConfigMD5` hashing.
 
 use std::fmt::{self, Write as _};
 use std::net::IpAddr;
@@ -9,7 +9,13 @@ use thiserror::Error;
 use url::Url;
 
 /// Current agent configuration schema version aligned with CFSMX `AGENT_CONFIG_SCHEMA_VERSION`.
-pub const AGENT_CONFIG_SCHEMA_VERSION: u8 = 7;
+pub const AGENT_CONFIG_SCHEMA_VERSION: u8 = 8;
+/// Default per-probe latency timeout in milliseconds (`3000ms`).
+pub const DEFAULT_PING_TIMEOUT_MS: u32 = 3_000;
+/// Minimum allowed per-probe latency timeout in milliseconds (`1000ms`).
+pub const MIN_PING_TIMEOUT_MS: u32 = 1_000;
+/// Maximum allowed per-probe latency timeout in milliseconds (`10000ms`).
+pub const MAX_PING_TIMEOUT_MS: u32 = 10_000;
 /// Default HTTP report interval in seconds.
 pub const DEFAULT_REPORT_INTERVAL_SEC: u32 = 60;
 /// Default WSS report interval in seconds.
@@ -158,7 +164,23 @@ pub struct TrafficCorrection {
     pub tx_correction: f64,
 }
 
-/// Schema v7 agent configuration (redacts `secret` in `Debug` output).
+/// Clamps a probe timeout value in milliseconds to `[MIN_PING_TIMEOUT_MS, MAX_PING_TIMEOUT_MS]`.
+#[must_use]
+pub const fn normalize_ping_timeout_ms(raw: u32) -> u32 {
+    if raw < MIN_PING_TIMEOUT_MS {
+        MIN_PING_TIMEOUT_MS
+    } else if raw > MAX_PING_TIMEOUT_MS {
+        MAX_PING_TIMEOUT_MS
+    } else {
+        raw
+    }
+}
+
+const fn default_ping_timeout_ms() -> u32 {
+    DEFAULT_PING_TIMEOUT_MS
+}
+
+/// Schema v8 agent configuration (redacts `secret` in `Debug` output).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
     /// Assigned server UUID; empty string triggers panel auto-discovery.
@@ -201,6 +223,9 @@ pub struct AgentConfig {
     pub connection_mode: ConnectionMode,
     /// Latency probe mode (`tcp` or `icmp`).
     pub ping_mode: PingMode,
+    /// Per-probe latency timeout in milliseconds (`1000..=10000`, Schema v8).
+    #[serde(default = "default_ping_timeout_ms")]
+    pub ping_timeout_ms: u32,
     /// Local source IP binding for latency probes (excluded from `ConfigMD5`).
     pub ping_source: String,
     /// HTTP/WSS User-Agent (excluded from `ConfigMD5`; synced via `X-Ua`).
@@ -245,6 +270,7 @@ impl Default for AgentConfig {
             interface: String::new(),
             connection_mode: ConnectionMode::Auto,
             ping_mode: PingMode::Tcp,
+            ping_timeout_ms: DEFAULT_PING_TIMEOUT_MS,
             ping_source: String::new(),
             ua: DEFAULT_USER_AGENT.to_owned(),
             account_scope: "off".to_owned(),
@@ -281,6 +307,7 @@ impl fmt::Debug for AgentConfig {
             .field("interface", &self.interface)
             .field("connection_mode", &self.connection_mode)
             .field("ping_mode", &self.ping_mode)
+            .field("ping_timeout_ms", &self.ping_timeout_ms)
             .field("ping_source", &self.ping_source)
             .field("ua", &self.ua)
             .field("account_scope", &self.account_scope)
@@ -342,6 +369,13 @@ pub fn serialize_agent_config(config: &AgentConfig) -> String {
     if version >= 6 {
         let _ = write!(out, "&ping_mode={}", config.ping_mode.as_str());
     }
+    if version >= 8 {
+        let _ = write!(
+            out,
+            "&ping_timeout_ms={}",
+            normalize_ping_timeout_ms(config.ping_timeout_ms)
+        );
+    }
     out
 }
 
@@ -382,6 +416,8 @@ pub struct DynamicConfigPatch {
     pub connection_mode: ConnectionMode,
     /// Ping mode.
     pub ping_mode: PingMode,
+    /// Per-probe latency timeout in milliseconds (`1000..=10000`).
+    pub ping_timeout_ms: u32,
     /// Optional one-shot traffic correction in GiB.
     pub correction: Option<TrafficCorrection>,
     /// Computed MD5 of the serialized config fields (excluding correction).
@@ -426,6 +462,7 @@ pub fn parse_remote_config_form(
     let mut interface = String::new();
     let mut connection_mode = ConnectionMode::Auto;
     let mut ping_mode = PingMode::Tcp;
+    let mut ping_timeout_ms = DEFAULT_PING_TIMEOUT_MS;
     let mut rx_correction: Option<f64> = None;
     let mut tx_correction: Option<f64> = None;
 
@@ -484,6 +521,18 @@ pub fn parse_remote_config_form(
             "interface" => interface = normalize_interface_list(&v)?,
             "connection_mode" => connection_mode = ConnectionMode::parse(&v)?,
             "ping_mode" => ping_mode = PingMode::parse(&v)?,
+            "ping_timeout_ms" => {
+                let parsed = parse_u32(&v, "ping_timeout_ms")?;
+                if !(MIN_PING_TIMEOUT_MS..=MAX_PING_TIMEOUT_MS).contains(&parsed) {
+                    return Err(ProtocolError::InvalidField {
+                        field: "ping_timeout_ms",
+                        reason: format!(
+                            "{parsed} out of range {MIN_PING_TIMEOUT_MS}..={MAX_PING_TIMEOUT_MS}"
+                        ),
+                    });
+                }
+                ping_timeout_ms = parsed;
+            }
             "rx_correction" => rx_correction = Some(parse_traffic_correction(&v, "rx_correction")?),
             "tx_correction" => tx_correction = Some(parse_traffic_correction(&v, "tx_correction")?),
             _ => {}
@@ -521,6 +570,7 @@ pub fn parse_remote_config_form(
         interface: interface.clone(),
         connection_mode,
         ping_mode,
+        ping_timeout_ms,
         ..AgentConfig::default()
     };
     let computed_md5 = compute_config_md5(&temp_cfg);
@@ -561,6 +611,7 @@ pub fn parse_remote_config_form(
         interface,
         connection_mode,
         ping_mode,
+        ping_timeout_ms,
         correction,
         computed_md5,
     })
@@ -927,6 +978,34 @@ mod tests {
         let corr = patch.correction.expect("correction present");
         assert!((corr.rx_correction - 12.5).abs() < f64::EPSILON);
         assert!((corr.tx_correction - 3.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn schema_v8_serializes_and_validates_ping_timeout_ms() {
+        let cfg = AgentConfig {
+            collect_interval: 2,
+            report_interval: 60,
+            wss_report_interval: Some(2),
+            reset_day: 1,
+            schema_version: 8,
+            custom_ct: "203.0.113.1:80".to_owned(),
+            connection_mode: ConnectionMode::Auto,
+            ping_mode: PingMode::Tcp,
+            ping_timeout_ms: 5_000,
+            ..AgentConfig::default()
+        };
+        let serialized = serialize_agent_config(&cfg);
+        assert!(serialized.ends_with("&ping_mode=tcp&ping_timeout_ms=5000"));
+        let md5 = compute_config_md5(&cfg);
+        let patch = parse_remote_config_form(&serialized, Some(&md5)).expect("valid v8 patch");
+        assert_eq!(patch.schema_version, 8);
+        assert_eq!(patch.ping_timeout_ms, 5_000);
+        assert_eq!(patch.computed_md5, md5);
+
+        let bad_low = serialized.replace("ping_timeout_ms=5000", "ping_timeout_ms=500");
+        assert!(parse_remote_config_form(&bad_low, None).is_err());
+        let bad_high = serialized.replace("ping_timeout_ms=5000", "ping_timeout_ms=20000");
+        assert!(parse_remote_config_form(&bad_high, None).is_err());
     }
 
     #[test]

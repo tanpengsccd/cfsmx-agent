@@ -6,8 +6,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use cfsmx_protocol::{
-    normalize_interface_list, normalize_ping_node, normalize_user_agent, AgentConfig,
-    ConnectionMode, DynamicConfigPatch, PingMode, AGENT_CONFIG_SCHEMA_VERSION,
+    normalize_interface_list, normalize_ping_node, normalize_ping_timeout_ms, normalize_user_agent,
+    AgentConfig, ConnectionMode, DynamicConfigPatch, PingMode, AGENT_CONFIG_SCHEMA_VERSION,
+    MAX_PING_TIMEOUT_MS, MIN_PING_TIMEOUT_MS,
 };
 
 /// Parses a shell-style `KEY="VALUE"` configuration file into a map.
@@ -150,6 +151,14 @@ pub fn config_from_kv<S: std::hash::BuildHasher>(
     {
         cfg.ping_mode = v;
     }
+    if let Some(v) = values
+        .get("PING_TIMEOUT_MS")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        if (MIN_PING_TIMEOUT_MS..=MAX_PING_TIMEOUT_MS).contains(&v) {
+            cfg.ping_timeout_ms = v;
+        }
+    }
     if let Some(v) = values.get("PING_SOURCE") {
         v.trim().clone_into(&mut cfg.ping_source);
     }
@@ -209,6 +218,7 @@ pub fn apply_dynamic_patch(cfg: &mut AgentConfig, patch: &DynamicConfigPatch) {
     cfg.interface.clone_from(&patch.interface);
     cfg.connection_mode = patch.connection_mode;
     cfg.ping_mode = patch.ping_mode;
+    cfg.ping_timeout_ms = normalize_ping_timeout_ms(patch.ping_timeout_ms);
     cfg.config_md5.clone_from(&patch.computed_md5);
 }
 
@@ -256,6 +266,11 @@ pub fn write_config(path: &Path, cfg: &AgentConfig) -> Result<()> {
         cfg.connection_mode.as_str(),
     );
     push_kv(&mut content, "PING_MODE", cfg.ping_mode.as_str());
+    push_kv(
+        &mut content,
+        "PING_TIMEOUT_MS",
+        &normalize_ping_timeout_ms(cfg.ping_timeout_ms).to_string(),
+    );
     push_kv(&mut content, "PING_SOURCE", &cfg.ping_source);
     push_kv(&mut content, "UA", &cfg.ua);
     push_kv(&mut content, "ACCOUNT_SCOPE", &cfg.account_scope);

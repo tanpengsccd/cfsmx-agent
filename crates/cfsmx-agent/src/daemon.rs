@@ -596,6 +596,7 @@ fn maybe_update_ua(cfg: &mut AgentConfig, target: ConfigTarget<'_>, raw_ua: &str
 fn probe_config_from(cfg: &AgentConfig) -> ProbeConfig {
     ProbeConfig {
         ping_mode: cfg.ping_mode,
+        ping_timeout_ms: cfg.ping_timeout_ms,
         ping_source: cfg.ping_source.clone(),
         ct: cfg.custom_ct.clone(),
         cu: cfg.custom_cu.clone(),

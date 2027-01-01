@@ -4,11 +4,14 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use cfsmx_protocol::{PingMode, ProbeMetric};
+use cfsmx_protocol::{
+    normalize_ping_timeout_ms, PingMode, ProbeMetric, DEFAULT_PING_TIMEOUT_MS, MAX_PING_TIMEOUT_MS,
+    MIN_PING_TIMEOUT_MS,
+};
 use tokio::net::{lookup_host, TcpSocket};
 use tokio::process::Command;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(DEFAULT_PING_TIMEOUT_MS as u64);
 const PROBE_MEDIAN_WINDOW: Duration = Duration::from_secs(120);
 const PROBE_WINDOW_CAPACITY: usize = 6;
 const PUBLIC_IP_TTL: Duration = Duration::from_secs(300);
@@ -49,9 +52,11 @@ pub struct ProbeSnapshot {
 }
 
 /// Active probe target configuration derived from `AgentConfig`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeConfig {
     pub ping_mode: PingMode,
+    /// Per-probe latency timeout in milliseconds (`1000..=10000`).
+    pub ping_timeout_ms: u32,
     pub ping_source: String,
     pub ct: String,
     pub cu: String,
@@ -61,6 +66,32 @@ pub struct ProbeConfig {
     pub node_2: String,
     pub node_3: String,
     pub node_4: String,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            ping_mode: PingMode::default(),
+            ping_timeout_ms: DEFAULT_PING_TIMEOUT_MS,
+            ping_source: String::new(),
+            ct: String::new(),
+            cu: String::new(),
+            cm: String::new(),
+            bd: String::new(),
+            node_1: String::new(),
+            node_2: String::new(),
+            node_3: String::new(),
+            node_4: String::new(),
+        }
+    }
+}
+
+impl ProbeConfig {
+    /// Returns the clamped per-probe timeout duration in `[1000ms, 10000ms]`.
+    #[must_use]
+    pub const fn effective_timeout(&self) -> Duration {
+        Duration::from_millis(normalize_ping_timeout_ms(self.ping_timeout_ms) as u64)
+    }
 }
 
 /// Rolling median + packet loss window matching CFSMX `rollingProbeHistory`.
@@ -250,15 +281,16 @@ impl TargetProber {
     ) -> ProbeSnapshot {
         let src: Option<IpAddr> = cfg.ping_source.trim().parse().ok();
         let mode = cfg.ping_mode;
+        let timeout = cfg.effective_timeout();
         let (r_ct, r_cu, r_cm, r_bd, r_n1, r_n2, r_n3, r_n4) = tokio::join!(
-            probe_once(&cfg.ct, mode, src),
-            probe_once(&cfg.cu, mode, src),
-            probe_once(&cfg.cm, mode, src),
-            probe_once(&cfg.bd, mode, src),
-            probe_once(&cfg.node_1, mode, src),
-            probe_once(&cfg.node_2, mode, src),
-            probe_once(&cfg.node_3, mode, src),
-            probe_once(&cfg.node_4, mode, src),
+            probe_once_with_timeout(&cfg.ct, mode, src, timeout),
+            probe_once_with_timeout(&cfg.cu, mode, src, timeout),
+            probe_once_with_timeout(&cfg.cm, mode, src, timeout),
+            probe_once_with_timeout(&cfg.bd, mode, src, timeout),
+            probe_once_with_timeout(&cfg.node_1, mode, src, timeout),
+            probe_once_with_timeout(&cfg.node_2, mode, src, timeout),
+            probe_once_with_timeout(&cfg.node_3, mode, src, timeout),
+            probe_once_with_timeout(&cfg.node_4, mode, src, timeout),
         );
         let now = Instant::now();
         self.ct.record(now, &cfg.ct, r_ct);
@@ -285,25 +317,43 @@ impl TargetProber {
     }
 }
 
-/// Probes a single target using TCP connect or ICMP echo (with graceful fallback if ICMP fails).
+/// Probes a single target using the default timeout (`3000ms`).
 pub async fn probe_once(target: &str, mode: PingMode, source: Option<IpAddr>) -> ProbeResult {
+    probe_once_with_timeout(target, mode, source, DEFAULT_PROBE_TIMEOUT).await
+}
+
+/// Probes a single target using TCP connect or ICMP echo bounded by `timeout`.
+pub async fn probe_once_with_timeout(
+    target: &str,
+    mode: PingMode,
+    source: Option<IpAddr>,
+    timeout: Duration,
+) -> ProbeResult {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return ProbeResult::default();
     }
+    let clamped = Duration::from_millis(timeout.as_millis().clamp(
+        u128::from(MIN_PING_TIMEOUT_MS),
+        u128::from(MAX_PING_TIMEOUT_MS),
+    ) as u64);
     match mode {
-        PingMode::Tcp => probe_tcp(trimmed, source).await,
+        PingMode::Tcp => probe_tcp(trimmed, source, clamped).await,
         PingMode::Icmp => {
-            let icmp = probe_icmp(trimmed, source).await;
+            let deadline = Instant::now() + clamped;
+            let icmp = probe_icmp(trimmed, source, clamped).await;
             if icmp.ok {
                 icmp
-            } else {
-                // Non-root or sandboxed environments where ICMP is blocked: fall back to TCP probe if port specified
-                if has_explicit_port(trimmed) {
-                    probe_tcp(trimmed, source).await
+            } else if has_explicit_port(trimmed) {
+                // Non-root or sandboxed environments where ICMP is blocked: fall back to TCP probe within remaining budget.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining >= Duration::from_millis(200) {
+                    probe_tcp(trimmed, source, remaining).await
                 } else {
                     icmp
                 }
+            } else {
+                icmp
             }
         }
     }
@@ -333,10 +383,10 @@ fn split_host_port(target: &str, default_port: u16) -> (String, u16) {
     (target.to_owned(), default_port)
 }
 
-async fn probe_tcp(target: &str, source: Option<IpAddr>) -> ProbeResult {
+async fn probe_tcp(target: &str, source: Option<IpAddr>, timeout: Duration) -> ProbeResult {
     let (host, port) = split_host_port(target, 80);
-    let Ok(Ok(addrs)) =
-        tokio::time::timeout(PROBE_TIMEOUT, lookup_host((host.as_str(), port))).await
+    let deadline = Instant::now() + timeout;
+    let Ok(Ok(addrs)) = tokio::time::timeout(timeout, lookup_host((host.as_str(), port))).await
     else {
         return ProbeResult {
             rtt_ms: -1,
@@ -380,8 +430,17 @@ async fn probe_tcp(target: &str, source: Option<IpAddr>) -> ProbeResult {
         let _ = socket.bind(SocketAddr::new(src, 0));
     }
 
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ProbeResult {
+            rtt_ms: -1,
+            loss: 100,
+            ok: false,
+        };
+    }
+
     let started = Instant::now();
-    match tokio::time::timeout(PROBE_TIMEOUT, socket.connect(remote)).await {
+    match tokio::time::timeout(remaining, socket.connect(remote)).await {
         Ok(Ok(_stream)) => ProbeResult {
             rtt_ms: started.elapsed().as_millis() as i64,
             loss: 0,
@@ -395,13 +454,31 @@ async fn probe_tcp(target: &str, source: Option<IpAddr>) -> ProbeResult {
     }
 }
 
-async fn probe_icmp(target: &str, source: Option<IpAddr>) -> ProbeResult {
+fn icmp_timeout_ms_arg(timeout: Duration) -> String {
+    let ms = timeout.as_millis().clamp(
+        u128::from(MIN_PING_TIMEOUT_MS),
+        u128::from(MAX_PING_TIMEOUT_MS),
+    ) as u64;
+    ms.to_string()
+}
+
+#[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
+fn icmp_timeout_secs_arg(timeout: Duration) -> String {
+    let ms = timeout.as_millis().clamp(
+        u128::from(MIN_PING_TIMEOUT_MS),
+        u128::from(MAX_PING_TIMEOUT_MS),
+    ) as u64;
+    ms.div_ceil(1_000).max(1).to_string()
+}
+
+async fn probe_icmp(target: &str, source: Option<IpAddr>, timeout: Duration) -> ProbeResult {
     let (host, _) = split_host_port(target, 80);
     let mut cmd = Command::new("ping");
     cmd.kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
-        cmd.args(["-n", "1", "-w", "2500"]);
+        let timeout_ms = icmp_timeout_ms_arg(timeout);
+        cmd.args(["-n", "1", "-w", &timeout_ms]);
         if let Some(src) = source {
             cmd.args(["-S", &src.to_string()]);
         }
@@ -409,7 +486,8 @@ async fn probe_icmp(target: &str, source: Option<IpAddr>) -> ProbeResult {
     }
     #[cfg(target_os = "macos")]
     {
-        cmd.args(["-c", "1", "-W", "2500"]);
+        let timeout_ms = icmp_timeout_ms_arg(timeout);
+        cmd.args(["-c", "1", "-W", &timeout_ms]);
         if let Some(src) = source {
             cmd.args(["-S", &src.to_string()]);
         }
@@ -417,7 +495,8 @@ async fn probe_icmp(target: &str, source: Option<IpAddr>) -> ProbeResult {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        cmd.args(["-c", "1", "-W", "2"]);
+        let timeout_secs = icmp_timeout_secs_arg(timeout);
+        cmd.args(["-c", "1", "-W", &timeout_secs]);
         if let Some(src) = source {
             cmd.args(["-I", &src.to_string()]);
         }
@@ -425,7 +504,7 @@ async fn probe_icmp(target: &str, source: Option<IpAddr>) -> ProbeResult {
     }
 
     let started = Instant::now();
-    let Ok(Ok(output)) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await else {
+    let Ok(Ok(output)) = tokio::time::timeout(timeout, cmd.output()).await else {
         return ProbeResult {
             rtt_ms: -1,
             loss: 100,
@@ -524,5 +603,31 @@ mod tests {
             parse_ping_time_ms("Reply from 203.0.113.1: bytes=32 time<1ms TTL=64"),
             Some(1)
         );
+    }
+
+    #[test]
+    fn probe_config_clamps_timeout_and_formats_icmp_args() {
+        let def = ProbeConfig::default();
+        assert_eq!(def.effective_timeout(), Duration::from_millis(3_000));
+
+        let low = ProbeConfig {
+            ping_timeout_ms: 100,
+            ..ProbeConfig::default()
+        };
+        assert_eq!(low.effective_timeout(), Duration::from_millis(1_000));
+
+        let custom = ProbeConfig {
+            ping_timeout_ms: 4_500,
+            ..ProbeConfig::default()
+        };
+        assert_eq!(custom.effective_timeout(), Duration::from_millis(4_500));
+        assert_eq!(icmp_timeout_ms_arg(custom.effective_timeout()), "4500");
+        assert_eq!(icmp_timeout_secs_arg(custom.effective_timeout()), "5");
+
+        let high = ProbeConfig {
+            ping_timeout_ms: 30_000,
+            ..ProbeConfig::default()
+        };
+        assert_eq!(high.effective_timeout(), Duration::from_millis(10_000));
     }
 }

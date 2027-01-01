@@ -55,7 +55,7 @@ fn dummy_payload(cfg: &AgentConfig) -> UpdatePayload {
         },
         collect_interval: cfg.collect_interval,
         report_interval: cfg.report_interval,
-        config_schema: Some("7".to_owned()),
+        config_schema: Some("8".to_owned()),
         config_md5: Some(cfg.config_md5.clone()),
         samples: Vec::new(),
     }
@@ -72,10 +72,11 @@ async fn mock_cfsmx_http_auto_discovery_dynamic_config_and_503() {
         report_interval: 60,
         wss_report_interval: Some(2),
         reset_day: 15,
-        schema_version: 7,
+        schema_version: 8,
         custom_ct: "203.0.113.1:80".to_owned(),
         connection_mode: ConnectionMode::Auto,
         ping_mode: PingMode::Tcp,
+        ping_timeout_ms: 5_000,
         ..AgentConfig::default()
     };
     let serialized = serialize_agent_config(&target_cfg);
@@ -94,8 +95,8 @@ async fn mock_cfsmx_http_auto_discovery_dynamic_config_and_503() {
             let req_text = String::from_utf8_lossy(&buf[..n]);
             assert!(req_text.contains("POST /update HTTP/1.1"));
             assert!(
-                req_text.contains("x-agent-config-schema: 7")
-                    || req_text.contains("X-Agent-Config-Schema: 7")
+                req_text.contains("x-agent-config-schema: 8")
+                    || req_text.contains("X-Agent-Config-Schema: 8")
             );
 
             let idx = count_clone.fetch_add(1, Ordering::SeqCst);
@@ -105,7 +106,7 @@ async fn mock_cfsmx_http_auto_discovery_dynamic_config_and_503() {
                      Content-Type: application/x-www-form-urlencoded\r\n\
                      X-CFSM-Auto-Discovery: created\r\n\
                      X-CFSM-Server-Id: srv-demo-001\r\n\
-                     X-Agent-Config-Schema: 7\r\n\
+                     X-Agent-Config-Schema: 8\r\n\
                      X-Agent-Config-Md5: {md5_clone}\r\n\
                      X-Ua: cfsm-custom/1.0\r\n\
                      Content-Length: {}\r\n\
@@ -115,7 +116,7 @@ async fn mock_cfsmx_http_auto_discovery_dynamic_config_and_503() {
                 ),
                 1 => format!(
                     "HTTP/1.1 204 No Content\r\n\
-                     X-Agent-Config-Schema: 7\r\n\
+                     X-Agent-Config-Schema: 8\r\n\
                      X-Agent-Config-Md5: {md5_clone}\r\n\
                      Connection: close\r\n\r\n"
                 ),
@@ -151,6 +152,7 @@ async fn mock_cfsmx_http_auto_discovery_dynamic_config_and_503() {
             assert_eq!(patch.computed_md5, expected_md5);
             assert_eq!(patch.reset_day, 15);
             assert_eq!(patch.custom_ct, "203.0.113.1:80");
+            assert_eq!(patch.ping_timeout_ms, 5_000);
             cfg.server_id = "srv-demo-001".to_owned();
             cfg.config_md5 = patch.computed_md5;
         }
@@ -203,7 +205,7 @@ async fn mock_cfsmx_wss_handshake_verifies_secret_and_handles_ack_and_409() {
                 .headers()
                 .get(AGENT_CONFIG_SCHEMA_HEADER)
                 .and_then(|v| v.to_str().ok());
-            assert_eq!(schema, Some("7"));
+            assert_eq!(schema, Some("8"));
             assert!(req.headers().get(AGENT_CONFIG_MD5_HEADER).is_some());
             Ok::<Response, ErrorResponse>(resp)
         })

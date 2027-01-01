@@ -50,7 +50,10 @@ async fn receive_request(listener: &TcpListener) -> anyhow::Result<(TcpStream, B
         if let Some(pos) = buf.windows(4).position(|s| s == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
             assert!(head.starts_with("post /api/agent/backfill "));
-            assert!(head.contains("x-agent-config-schema: 7"));
+            assert!(head.contains(&format!(
+                "x-agent-config-schema: {}",
+                cfsmx_protocol::AGENT_CONFIG_SCHEMA_VERSION
+            )));
             let size: usize = head
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length: "))
