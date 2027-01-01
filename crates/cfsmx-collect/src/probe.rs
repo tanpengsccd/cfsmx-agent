@@ -454,6 +454,7 @@ async fn probe_tcp(target: &str, source: Option<IpAddr>, timeout: Duration) -> P
     }
 }
 
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 fn icmp_timeout_ms_arg(timeout: Duration) -> String {
     let ms = timeout.as_millis().clamp(
         u128::from(MIN_PING_TIMEOUT_MS),

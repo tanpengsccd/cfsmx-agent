@@ -41,7 +41,7 @@ func handle(w http.ResponseWriter, r *http.Request) {
 			Count int   `json:"sample_count"`
 		}
 	}
-	if r.Method != "POST" || r.Header.Get("X-Agent-Config-Schema") != "7" ||
+	if r.Method != "POST" || r.Header.Get("X-Agent-Config-Schema") != "8" ||
 		json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) != nil {
 		fail(w)
 		return
@@ -80,7 +80,7 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		fmt.Println("config-200")
 		w.Header().Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
 		w.Header().Set("X-Ua", "demo-sync")
-		fmt.Fprint(w, "collect_interval=0&report_interval=2&reset_day=1&schema_version=7&connection_mode=http&ping_mode=tcp")
+		fmt.Fprint(w, "collect_interval=0&report_interval=2&reset_day=1&schema_version=8&connection_mode=http&ping_mode=tcp&ping_timeout_ms=4500")
 	default:
 		fail(w)
 	}
